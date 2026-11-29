@@ -73,8 +73,10 @@ const journeys = {
     // 열면 최상위 프레임만 보이고 자식은 접혀 있다. 사용자처럼 프레임 행의 펼치기 단추를 누른다.
     await layerRow(page, 'Landing page').getByRole('button', { name: '펼치기' }).click();
     ev.check('펼친 레이어 목록에 고정 문서 레이어(VERIFY Card)', await layerRow(page, FIXTURE_LAYER).isVisible());
-    ev.check('캔버스에 고정 문서 글자', await page.locator('main, .canvas-wrap, body').getByText(FIXTURE_TEXT).first().isVisible().catch(() => false));
-    const saved = await readAutosave(page);
+    ev.check('캔버스에 고정 문서 글자', await page.locator('.canvas-viewport').getByText(FIXTURE_TEXT).first().isVisible().catch(() => false));
+    // 자동 저장은 그린 뒤 비동기로 IndexedDB에 쓴다. 최대 5초 기다리며 다시 읽는다.
+    let saved = await readAutosave(page);
+    for (let tries = 0; tries < 20 && !(saved ?? '').includes(FIXTURE_DOC_NAME); tries++) { await page.waitForTimeout(250); saved = await readAutosave(page); }
     ev.check('자동 저장소(canvas-studio-v1)에 고정 문서 이름', Boolean(saved && JSON.parse(saved).name === FIXTURE_DOC_NAME), saved ? JSON.parse(saved).name : null);
     await ev.shot('after-open');
   },
@@ -91,7 +93,9 @@ const journeys = {
     const saved = JSON.parse(readFileSync(file, 'utf8'));
     ev.check('내려받은 JSON의 name이 바꾼 이름', saved.name === token, saved.name);
     ev.check('내려받은 JSON이 문서 형식(version·pages)', typeof saved.version === 'number' && Array.isArray(saved.pages), { version: saved.version, pages: saved.pages?.length });
-    for (let tries = 0; tries < 20 && !((await readAutosave(page)) ?? '').includes(token); tries++) await page.waitForTimeout(250);
+    let persisted = await readAutosave(page);
+    for (let tries = 0; tries < 20 && !(persisted ?? '').includes(token); tries++) { await page.waitForTimeout(250); persisted = await readAutosave(page); }
+    ev.check('새로 고침 전 자동 저장본에 바꾼 이름', Boolean(persisted && JSON.parse(persisted).name === token), persisted ? JSON.parse(persisted).name : null);
     await page.reload();
     await page.getByLabel('문서 이름').waitFor();
     ev.check('새로 고침 뒤 문서 이름 유지', (await docName(page)) === token, await docName(page));
