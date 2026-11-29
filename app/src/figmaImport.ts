@@ -146,7 +146,8 @@ function figMatrix(node: FigNode): Matrix {
 /** Figma 월드 행렬(지역 0,0 → 페이지)을 우리 표현(회전 전 상자 + 중심 기준 행렬)으로 바꾼다. */
 function placeBox(world: Matrix, width: number, height: number): { x: number; y: number; transform: Matrix } {
   const center = applyPoint(world, { x: width / 2, y: height / 2 });
-  const round = (value: number): number => Math.round(value * 100) / 100;
+  // -0.004 같은 값은 반올림하면 -0이 되는데, JSON 저장 후 0으로 바뀌어 저장본과 원본이 달라진다 → 0으로 맞춘다.
+  const round = (value: number): number => Math.round(value * 100) / 100 || 0;
   return { x: round(center.x - width / 2), y: round(center.y - height / 2), transform: cleanMatrix(linearPart(world)) };
 }
 

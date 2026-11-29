@@ -43,6 +43,16 @@ describe('Figma import', () => {
     expect(imported.report.unappliedOverrides).toBe(0);
   });
 
+  it('rounds tiny negative offsets to 0, not -0, so the saved copy equals the import', () => {
+    const root = figNode(1, 'FRAME', 'Screen', 0, 0, 320, 240);
+    const child = figNode(2, 'RECTANGLE', 'Edge', -0.003, -0.004, 100, 50);
+    const fig = { nodes: [root, child], nodeMap: new Map([['1:1', root], ['1:2', child]]), childrenMap: new Map([['1:1', [child]]]) } as unknown as FigDocument;
+    const { document } = importFigNode(fig, '1:1');
+    const edge = walkPage(document.pages[0]!)[1]!;
+    expect(Object.is(edge.x, 0) && Object.is(edge.y, 0)).toBe(true);
+    expect(parseDocument(JSON.stringify(document))).toEqual(document);
+  });
+
   /** 페이지(CANVAS) 아래에 노드를 둔 최소 파일. internal은 라이브러리용 숨은 페이지에 둘 노드다. */
   const pageFile = (top: FigNode[], internal: FigNode[] = [], images: Record<string, Uint8Array> = {}): FigDocument => {
     const page = { guid: { sessionID: 0, localID: 1 }, type: 'CANVAS', name: 'Page 1' } as FigNode;
