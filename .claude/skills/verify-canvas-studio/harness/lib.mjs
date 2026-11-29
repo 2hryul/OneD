@@ -110,3 +110,29 @@ export function zipEntries(buffer) {
   }
   return entries;
 }
+
+/**
+ * 앱의 자동 저장본(문서 JSON 문자열). IndexedDB `canvas-studio-docs`를 먼저 읽고, 없으면 예전 위치인 localStorage를 읽는다.
+ * 두 위치를 다 보므로 trunk(예전 앱)와 헤드에서 같은 여정을 돌릴 수 있다.
+ */
+export async function readAutosave(page) {
+  return page.evaluate(async () => {
+    const fromDb = await new Promise((resolve) => {
+      try {
+        const request = indexedDB.open('canvas-studio-docs');
+        // 데이터베이스가 없으면 여기서 만들지 않는다(앱이 버전 1 저장소를 만든다).
+        request.onupgradeneeded = () => { request.transaction?.abort(); resolve(null); };
+        request.onerror = () => resolve(null);
+        request.onsuccess = () => {
+          const db = request.result;
+          if (!db.objectStoreNames.contains('docs')) { db.close(); resolve(null); return; }
+          const get = db.transaction('docs').objectStore('docs').get('canvas-studio-v1');
+          get.onsuccess = () => { db.close(); resolve(typeof get.result === 'string' ? get.result : null); };
+          get.onerror = () => { db.close(); resolve(null); };
+        };
+      } catch { resolve(null); }
+    });
+    if (fromDb !== null) return fromDb;
+    try { return localStorage.getItem('canvas-studio-v1'); } catch { return null; }
+  });
+}

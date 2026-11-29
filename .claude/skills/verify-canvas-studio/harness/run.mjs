@@ -6,7 +6,7 @@
 import { chromium } from 'playwright-core';
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join, basename } from 'node:path';
-import { DEFAULT_PORT, SKILL_DIR, findBrowser, startServer, stopPid, newEvidenceDir, zipEntries, probe, PID_FILE } from './lib.mjs';
+import { DEFAULT_PORT, SKILL_DIR, findBrowser, startServer, stopPid, newEvidenceDir, zipEntries, probe, PID_FILE, readAutosave } from './lib.mjs';
 import { rmSync } from 'node:fs';
 import { exportQuality } from './export-quality.mjs';
 
@@ -60,9 +60,6 @@ async function openViaButton(page, file) {
   await (await chooser).setFiles(file);
 }
 
-async function readAutosave(page) {
-  return page.evaluate(() => localStorage.getItem('canvas-studio-v1'));
-}
 
 const journeys = {
   /** JSON 열기: 고정 문서를 열면 이름·레이어·캔버스 글자가 바뀌고 자동 저장소에도 들어간다. */
@@ -78,7 +75,7 @@ const journeys = {
     ev.check('펼친 레이어 목록에 고정 문서 레이어(VERIFY Card)', await layerRow(page, FIXTURE_LAYER).isVisible());
     ev.check('캔버스에 고정 문서 글자', await page.locator('main, .canvas-wrap, body').getByText(FIXTURE_TEXT).first().isVisible().catch(() => false));
     const saved = await readAutosave(page);
-    ev.check('자동 저장소(localStorage canvas-studio-v1)에 고정 문서 이름', Boolean(saved && JSON.parse(saved).name === FIXTURE_DOC_NAME), saved ? JSON.parse(saved).name : null);
+    ev.check('자동 저장소(canvas-studio-v1)에 고정 문서 이름', Boolean(saved && JSON.parse(saved).name === FIXTURE_DOC_NAME), saved ? JSON.parse(saved).name : null);
     await ev.shot('after-open');
   },
 
@@ -94,7 +91,7 @@ const journeys = {
     const saved = JSON.parse(readFileSync(file, 'utf8'));
     ev.check('내려받은 JSON의 name이 바꾼 이름', saved.name === token, saved.name);
     ev.check('내려받은 JSON이 문서 형식(version·pages)', typeof saved.version === 'number' && Array.isArray(saved.pages), { version: saved.version, pages: saved.pages?.length });
-    await page.waitForFunction((t) => (localStorage.getItem('canvas-studio-v1') ?? '').includes(t), token, { timeout: 5_000 }).catch(() => {});
+    for (let tries = 0; tries < 20 && !((await readAutosave(page)) ?? '').includes(token); tries++) await page.waitForTimeout(250);
     await page.reload();
     await page.getByLabel('문서 이름').waitFor();
     ev.check('새로 고침 뒤 문서 이름 유지', (await docName(page)) === token, await docName(page));

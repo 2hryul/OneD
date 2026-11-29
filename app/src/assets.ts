@@ -76,13 +76,22 @@ export async function contentId(bytes: Uint8Array): Promise<string> {
   return [...new Uint8Array(digest)].map((value) => value.toString(16).padStart(2, '0')).join('');
 }
 
-function openDb(): Promise<IDBDatabase> {
+/**
+ * IndexedDB 데이터베이스를 연다. 저장소가 하나뿐인 데이터베이스만 쓰므로 버전은 1로 고정하고, 처음 열 때 그 저장소를 만든다.
+ * 시크릿 창이나 막힌 브라우저처럼 IndexedDB를 쓸 수 없으면 거부한다.
+ */
+export function openIndexedDb(name: string, store: string, options?: IDBObjectStoreParameters): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, 1);
-    request.onupgradeneeded = () => request.result.createObjectStore(STORE, { keyPath: 'id' });
+    if (typeof indexedDB === 'undefined') { reject(new Error(`[openIndexedDb] ${name} - 이 브라우저는 IndexedDB를 쓸 수 없습니다`)); return; }
+    const request = indexedDB.open(name, 1);
+    request.onupgradeneeded = () => request.result.createObjectStore(store, options);
     request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(new Error(`[openDb] 이미지 저장소 열기 실패 - ${request.error?.message ?? 'unknown'}`));
+    request.onerror = () => reject(new Error(`[openIndexedDb] ${name} 열기 실패 - ${request.error?.message ?? 'unknown'}`));
   });
+}
+
+function openDb(): Promise<IDBDatabase> {
+  return openIndexedDb(DB_NAME, STORE, { keyPath: 'id' });
 }
 
 function run<T>(mode: IDBTransactionMode, work: (store: IDBObjectStore) => IDBRequest<T> | void): Promise<T | undefined> {

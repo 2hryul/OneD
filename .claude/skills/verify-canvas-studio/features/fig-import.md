@@ -46,6 +46,6 @@ Preconditions:
 - 가져오기 보고서 창도 `class="import-modal report-modal"`이다. 가져오기 창을 기다릴 때는 `.import-modal`만으로 찾지 말고 `hasText: 'Figma 프레임 가져오기'`로 좁힌다(안 그러면 보고서 창을 가져오기 창으로 착각해 닫힘 대기가 끝나지 않는다).
 - `.fig`와 그 스크린샷은 사용자 디자인이다. 증거 폴더(`.verify-evidence/`, Git 제외) 밖으로 복사하거나 커밋하지 않는다.
 - 큰 파일(50MB, 2만 노드)은 해석에 수십 초 걸릴 수 있다. 창 대기 60초, 가져오기 대기 120초다.
-- 가져온 문서가 크면 localStorage 한도를 넘어 `자동 저장 공간이 부족합니다…`가 뜰 수 있다. 그때 `fig-autosave` 확인은 실패해야 맞다.
+- 자동 저장본은 IndexedDB라 큰 문서도 저장된다. IndexedDB를 쓸 수 없는 브라우저에서 localStorage로 물러났을 때만 약 5MB를 넘으면 `자동 저장 공간이 부족합니다…`가 뜨고, 그때 `fig-autosave` 확인은 실패해야 맞다.
 - 가져오기 뒤 글꼴이 PC에 없으면 글리프 윤곽으로 그려진다. 화면 비교 시 글꼴 차이를 버그로 보기 전에 이 동작을 고려한다.
 - 글리프 윤곽 blob은 2차 곡선(명령 3)을 쓰고 윤곽마다 닫기(0)로 시작한다. openfig-core 0.4.1의 `geometryBlobToSVGPath`는 2차 곡선을 몰라 `Z M…`만 남기므로 `glyphs.ts`의 `glyphBlobToPath`가 직접 읽는다. 콘솔에 `<path> attribute d: Expected moveto path command ("Z M…")`가 보이면 이 경로가 깨진 것이다(이전 버전이 저장한 윤곽은 그리지 않고 대체 글꼴로 그린다).

@@ -6,7 +6,7 @@
 
 - `open-json` JSON 파일을 열어 문서 이름·페이지·레이어·캔버스를 바꾼다.
 - `open-notice` 상태 표시줄에 `<파일 이름>을(를) 열었습니다.`를 보여 준다.
-- `open-autosave` 연 문서가 localStorage `canvas-studio-v1`에 저장된다.
+- `open-autosave` 연 문서가 자동 저장본(IndexedDB `canvas-studio-docs`의 `canvas-studio-v1`)에 저장된다.
 - `open-error` 형식이 틀린 파일은 `열기 실패: …`를 보여 주고 지금 문서를 지킨다(여정 없음).
 
 ## How to get to it (user POV)
@@ -25,7 +25,7 @@ Preconditions:
 - **이름·페이지.** `문서 이름` 입력란이 `VERIFY 문서`, 페이지 목록에 `Verify page`.
 - **레이어.** `Landing page` 행의 `펼치기`를 누르면 `VERIFY Card` 행이 보인다.
 - **캔버스.** 캔버스에 `Verify text 검증` 글자가 보인다.
-- **저장된 값.** `localStorage['canvas-studio-v1']`의 `name`이 `VERIFY 문서`.
+- **저장된 값.** 자동 저장본(`readAutosave`)의 `name`이 `VERIFY 문서`.
 - **증거.** `01-before-open.png`(샘플 문서), `02-after-open.png`(고정 문서), `summary.json`.
 
 ## Gotchas
