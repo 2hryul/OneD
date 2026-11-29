@@ -1,6 +1,6 @@
 # JSON 열기
 
-사용자가 위쪽 **열기**로 Canvas Studio JSON 문서를 고르면, 지금 문서가 그 문서로 바뀌고(되돌리기 가능) 화면이 프레임에 맞춰지며 자동 저장본도 그 문서가 된다.
+사용자가 위쪽 **열기**로 Canvas Studio JSON 문서를 고르면, 지금 문서가 그 문서로 바뀌고(되돌리기 가능) 화면이 첫 페이지 전체에 맞춰지며(100%보다 키우지는 않는다) 자동 저장본도 그 문서가 된다.
 
 ## Sub-features
 
@@ -32,4 +32,4 @@ Preconditions:
 
 - 연 직후 레이어 목록은 최상위 프레임만 보이고 자식은 접혀 있다. 자식 이름을 찾기 전에 펼친다.
 - 상태 표시줄 알림은 다음 동작에서 바뀐다. 열자마자 읽는다.
-- JSON 안의 `assets`(base64 그림)는 IndexedDB로 들어간다. 그림이 든 문서를 검증하면 캔버스의 `img`도 확인한다.
+- JSON 안의 `assets`(base64 그림)는 IndexedDB `canvas-studio-assets`(저장소 `assets`)로 들어간다. 그림 채우기는 캔버스에 `img`로 그리지 않는다. DOM 렌더러는 `.design-node`·`.fill-layer`의 CSS 배경(`blob:` 주소)으로, Canvas 렌더러는 `<canvas>`에 그린다. 그림이 든 문서를 검증하면 요소의 계산된 `background-image`에 `blob:`이 있는지 본다.
