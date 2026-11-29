@@ -64,8 +64,8 @@ export interface Startup {
   document: DesignDocument;
   /** 저장본을 읽지 못해 샘플로 시작했거나, 작은 저장소로 물러났을 때 보여 줄 안내. 정상이면 undefined. */
   notice?: string;
-  /** 보관 중인 복구본 원문. 없으면 null. */
-  recovery: string | null;
+  /** 보관 중인 복구본 원문들(먼저 보관한 것부터). 없으면 빈 목록. */
+  recovery: string[];
   /** 이번 실행에서 자동 저장에 쓸 저장소. */
   store: DocStore;
 }
@@ -85,7 +85,7 @@ export async function openStartup(primary: DocStore, legacy: KeyValueStore | nul
   } catch (error) {
     const fallback = legacy ? keyValueDocStore(legacy) : null;
     const why = `브라우저 저장소(IndexedDB)를 쓸 수 없어 ${fallback ? '작은 저장소(약 5MB)에 자동 저장합니다' : '자동 저장하지 않습니다'} (${reason(error)}). 큰 문서는 JSON 저장으로 보관하세요.`;
-    if (!fallback) return { document: sampleDocument(), notice: why, recovery: null, store: unavailableStore() };
+    if (!fallback) return { document: sampleDocument(), notice: why, recovery: [], store: unavailableStore() };
     const loaded = await loadStoredDocument(fallback);
     return { ...loaded, notice: loaded.notice ?? why, store: fallback };
   }
@@ -93,37 +93,59 @@ export async function openStartup(primary: DocStore, legacy: KeyValueStore | nul
 }
 
 /**
- * localStorage의 저장본과 복구본을 IndexedDB로 옮긴다. 옮긴 값만 localStorage에서 지운다.
- * IndexedDB에 이미 다른 저장본이 있으면(다른 탭이 먼저 옮김 등) localStorage 저장본은 복구본 자리가 비어 있을 때만 그리로 옮기고,
- * 자리가 없으면 localStorage에 그대로 둔다. 어느 경우에도 사용자의 작업을 지우지 않는다.
+ * localStorage의 저장본과 복구본을 IndexedDB로 옮긴다.
+ * IndexedDB에 이미 다른 저장본이 있으면(다른 탭이 먼저 옮김 등) localStorage 저장본은 복구본 목록에 더한다.
+ * 모든 쓰기가 끝난 뒤에만 localStorage를 지우고, 그 사이 다른 탭이 값을 바꿨으면 지우지 않는다(다음 실행에서 다시 옮긴다).
+ * 그래서 중간에 실패해도 localStorage는 그대로이고, 어느 경우에도 사용자의 작업을 지우지 않는다.
  */
 async function migrateLegacy(legacy: KeyValueStore, target: DocStore): Promise<void> {
   let raw: string | null = null;
-  let recovery: string | null = null;
-  try { raw = legacy.getItem(STORAGE_KEY); recovery = legacy.getItem(RECOVERY_KEY); }
+  let recoveryRaw: string | null = null;
+  try { raw = legacy.getItem(STORAGE_KEY); recoveryRaw = legacy.getItem(RECOVERY_KEY); }
   catch { /* localStorage를 읽을 수 없으면 옮길 것도 없다 */ }
   const current = await target.get(STORAGE_KEY);
-  if (raw === null && recovery === null) return;
-  let currentRecovery = await target.get(RECOVERY_KEY);
-  if (recovery !== null && currentRecovery === null) { await target.set(RECOVERY_KEY, recovery); currentRecovery = recovery; }
-  if (recovery !== null && currentRecovery === recovery) forget(legacy, RECOVERY_KEY);
-  if (raw === null) return;
-  if (current === null) await target.set(STORAGE_KEY, raw);
-  else if (current !== raw) {
-    if (currentRecovery !== null) return;
-    await target.set(RECOVERY_KEY, raw);
+  if (raw === null && recoveryRaw === null) return;
+  const rescue = parseRecoveries(recoveryRaw);
+  if (raw !== null) {
+    if (current === null) await target.set(STORAGE_KEY, raw);
+    else if (current !== raw) rescue.push(raw);
   }
-  forget(legacy, STORAGE_KEY);
+  if (rescue.length) await addRecoveries(target, rescue);
+  forgetIf(legacy, STORAGE_KEY, raw);
+  forgetIf(legacy, RECOVERY_KEY, recoveryRaw);
 }
 
-function forget(store: KeyValueStore, key: string): void {
-  try { store.removeItem(key); } catch { /* 지우지 못해도 다음 실행에서 같은 값이면 다시 지운다 */ }
+/** 옮긴 값이 아직 그대로일 때만 지운다. */
+function forgetIf(store: KeyValueStore, key: string, copied: string | null): void {
+  if (copied === null) return;
+  try { if (store.getItem(key) === copied) store.removeItem(key); } catch { /* 지우지 못해도 다음 실행에서 같은 값이면 다시 지운다 */ }
+}
+
+/**
+ * 복구본 칸의 값을 목록으로 읽는다. 지금은 원문들의 JSON 배열을, 예전 버전은 원문 하나를 그대로 저장했다.
+ * 문서 원문은 객체(또는 깨진 글자)라 문자열 배열과 헷갈리지 않는다.
+ */
+export function parseRecoveries(raw: string | null): string[] {
+  if (raw === null) return [];
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (Array.isArray(value) && value.every((item) => typeof item === 'string')) return value as string[];
+  } catch { /* 깨진 원문 하나 */ }
+  return [raw];
+}
+
+/** 복구본 목록에 원문들을 더한다(이미 있는 것은 건너뛴다). 쓰지 못하면 던진다. */
+async function addRecoveries(store: DocStore, items: readonly string[]): Promise<void> {
+  const list = parseRecoveries(await store.get(RECOVERY_KEY));
+  const added = items.filter((item, index) => !list.includes(item) && items.indexOf(item) === index);
+  if (!added.length) return;
+  await store.set(RECOVERY_KEY, JSON.stringify([...list, ...added]));
 }
 
 /**
  * 자동 저장본을 읽어 시작 문서를 정한다.
- * 저장본을 해석하지 못하면 원문을 복구 키로 옮긴 뒤 샘플로 시작한다.
- * 곧바로 이어지는 자동 저장이 원문을 덮어쓰므로, 옮기지 않으면 사용자의 작업이 사라진다.
+ * 저장본을 해석하지 못하면 원문을 복구본 목록에 더한 뒤 샘플로 시작한다.
+ * 곧바로 이어지는 자동 저장이 원문을 덮어쓰므로, 더하지 않으면 사용자의 작업이 사라진다. 더하지 못했으면 그렇게 알린다.
  */
 export async function loadStoredDocument(store: DocStore): Promise<Omit<Startup, 'store'>> {
   let raw: string | null;
@@ -132,12 +154,8 @@ export async function loadStoredDocument(store: DocStore): Promise<Omit<Startup,
   if (!raw) return { document: sampleDocument(), recovery: await readRecovery(store) };
   try { return { document: parseDocument(raw), recovery: await readRecovery(store) }; }
   catch (error) {
-    // 이전 실패의 복구본이 남아 있으면 지우지 않는다. 사용자가 아직 꺼내지 않은 작업일 수 있다.
-    let kept = false;
-    try {
-      if (await store.get(RECOVERY_KEY) === null) await store.set(RECOVERY_KEY, raw);
-      kept = true;
-    } catch { kept = false; }
+    let kept: boolean;
+    try { await addRecoveries(store, [raw]); kept = true; } catch { kept = false; }
     const where = kept ? '이전 작업은 복구본으로 보관했습니다.' : '복구본도 저장하지 못했습니다.';
     return { document: sampleDocument(), notice: `자동 저장본을 열지 못해 샘플로 시작했습니다 (${reason(error)}). ${where}`, recovery: await readRecovery(store) };
   }
@@ -165,10 +183,10 @@ export function autosaver(store: DocStore): (document: DesignDocument) => Promis
   };
 }
 
-/** 보관 중인 복구본 원문. 없거나 읽을 수 없으면 null. */
-export async function readRecovery(store: DocStore): Promise<string | null> {
-  try { return await store.get(RECOVERY_KEY); }
-  catch { return null; }
+/** 보관 중인 복구본 원문들. 없거나 읽을 수 없으면 빈 목록. */
+export async function readRecovery(store: DocStore): Promise<string[]> {
+  try { return parseRecoveries(await store.get(RECOVERY_KEY)); }
+  catch { return []; }
 }
 
 /** IndexedDB도 localStorage도 쓸 수 없을 때. 편집은 되고 저장은 늘 실패로 알린다. */

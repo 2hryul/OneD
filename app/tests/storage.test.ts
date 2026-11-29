@@ -15,14 +15,14 @@ function memoryStore(initial: Record<string, string> = {}, failWrites = false) {
 }
 
 /** IndexedDB 흉내. 용량 제한이 없다. broken이면 열 때부터 실패한다(시크릿 창·막힌 브라우저). */
-function memoryDb(initial: Record<string, string> = {}, options: { broken?: boolean; writes?: string[] } = {}): DocStore & { data: Map<string, string> } {
+function memoryDb(initial: Record<string, string> = {}, options: { broken?: boolean; writes?: string[]; failSetOver?: number; onGet?: () => void } = {}): DocStore & { data: Map<string, string> } {
   const data = new Map(Object.entries(initial));
   const guard = async (): Promise<void> => { if (options.broken) throw new Error('IndexedDB blocked'); };
   return {
     kind: 'indexeddb',
     data,
-    get: async (key) => { await guard(); return data.get(key) ?? null; },
-    set: async (key, value) => { await guard(); options.writes?.push(value); data.set(key, value); },
+    get: async (key) => { await guard(); options.onGet?.(); await Promise.resolve(); return data.get(key) ?? null; },
+    set: async (key, value) => { await guard(); if (options.failSetOver !== undefined && value.length > options.failSetOver) throw new Error('QuotaExceededError'); options.writes?.push(value); data.set(key, value); },
     remove: async (key) => { await guard(); data.delete(key); }
   };
 }
@@ -44,14 +44,25 @@ describe('auto-save recovery', () => {
     const result = await loadStoredDocument(store);
     expect(result.document.name).toBe('Untitled design');
     expect(result.notice).toContain('복구본으로 보관');
-    expect(result.recovery).toBe(raw);
-    expect(await readRecovery(store)).toBe(raw);
+    expect(result.recovery).toEqual([raw]);
+    expect(await readRecovery(store)).toEqual([raw]);
   });
 
-  it('does not overwrite an earlier recovery copy', async () => {
+  it('keeps a broken document beside an earlier recovery copy instead of dropping it', async () => {
+    // 예전 버전은 복구본 칸에 원문 하나를 그대로 저장했다. 그 값도 목록의 첫 항목으로 읽는다.
     const store = memoryDb({ [STORAGE_KEY]: '{not json', [RECOVERY_KEY]: 'older work' });
+    const result = await loadStoredDocument(store);
+    expect(result.notice).toContain('복구본으로 보관');
+    expect(await readRecovery(store)).toEqual(['older work', '{not json']);
+    // 같은 원문을 다시 만나도 두 번 담지 않는다.
     await loadStoredDocument(store);
-    expect(await readRecovery(store)).toBe('older work');
+    expect(await readRecovery(store)).toEqual(['older work', '{not json']);
+  });
+
+  it('says so when the broken document could not be kept', async () => {
+    const store = memoryDb({ [STORAGE_KEY]: '{not json' });
+    const failing: DocStore = { ...store, set: async () => { throw new Error('QuotaExceededError'); } };
+    expect((await loadStoredDocument(failing)).notice).toContain('복구본도 저장하지 못했습니다');
   });
 
   it('reports a failed save instead of throwing', async () => {
@@ -79,8 +90,8 @@ describe('IndexedDB auto-save', () => {
     const startup = await openStartup(db, legacy);
     expect(startup.document.name).toBe('Untitled design');
     expect(startup.notice).toContain('샘플로 시작');
-    // 먼저 있던 복구본이 남고, 깨진 저장본은 IndexedDB 저장 자리에 그대로 옮겨진다(다음 자동 저장이 덮는다).
-    expect(startup.recovery).toBe('older work');
+    // 먼저 있던 복구본이 남고, 깨진 저장본도 복구본 목록에 더해진다.
+    expect(startup.recovery).toEqual(['older work', '{not json']);
     expect(legacy.data.size).toBe(0);
   });
 
@@ -89,12 +100,46 @@ describe('IndexedDB auto-save', () => {
     const db = memoryDb({ [STORAGE_KEY]: named('Newer') });
     const startup = await openStartup(db, legacy);
     expect(startup.document.name).toBe('Newer');
-    expect(startup.recovery).toBe(named('Older tab'));
+    expect(startup.recovery).toEqual([named('Older tab')]);
     expect(legacy.data.size).toBe(0);
-    // 복구본 자리도 차 있으면 localStorage에 그대로 둔다.
-    const crowded = memoryStore({ [STORAGE_KEY]: named('Older tab') });
-    await openStartup(memoryDb({ [STORAGE_KEY]: named('Newer'), [RECOVERY_KEY]: 'kept' }), crowded);
-    expect(crowded.data.get(STORAGE_KEY)).toBe(named('Older tab'));
+    // 복구본이 이미 있어도 목록에 더해 앱에서 받을 수 있다(localStorage에 보이지 않게 남기지 않는다).
+    const crowded = memoryStore({ [STORAGE_KEY]: named('Older tab'), [RECOVERY_KEY]: 'legacy rescue' });
+    const later = await openStartup(memoryDb({ [STORAGE_KEY]: named('Newer'), [RECOVERY_KEY]: 'kept' }), crowded);
+    expect(later.recovery).toEqual(['kept', 'legacy rescue', named('Older tab')]);
+    expect(crowded.data.size).toBe(0);
+  });
+
+  it('keeps a broken IndexedDB document even after migration filled the recovery list', async () => {
+    const db = memoryDb({ [STORAGE_KEY]: named('Newer') });
+    await openStartup(db, memoryStore({ [STORAGE_KEY]: named('Older tab') }));
+    db.data.set(STORAGE_KEY, '{"name":"Broken but mine",');
+    const startup = await openStartup(db, memoryStore());
+    // 앱은 시작 문서를 곧바로 자동 저장한다. 그래도 깨진 원문은 복구본 목록에 남아야 한다.
+    await autosaver(startup.store)(startup.document);
+    expect(startup.notice).toContain('복구본으로 보관');
+    expect(startup.recovery).toEqual([named('Older tab'), '{"name":"Broken but mine",']);
+  });
+
+  it('leaves localStorage untouched when IndexedDB fails part-way, so the recovery copy stays reachable', async () => {
+    const big = JSON.stringify({ ...sampleDocument(), name: 'Big work', pad: 'x'.repeat(50_000) });
+    const legacy = memoryStore({ [STORAGE_KEY]: big, [RECOVERY_KEY]: named('Older rescued work') });
+    const db = memoryDb({}, { failSetOver: 10_000 });
+    const startup = await openStartup(db, legacy);
+    expect(startup.store.kind).toBe('localstorage');
+    expect(startup.document.name).toBe('Big work');
+    expect(startup.recovery).toEqual([named('Older rescued work')]);
+    expect([...legacy.data.keys()].sort()).toEqual([RECOVERY_KEY, STORAGE_KEY].sort());
+  });
+
+  it('does not delete an edit an old tab saved to localStorage during migration', async () => {
+    const legacy = memoryStore({ [STORAGE_KEY]: named('v1') });
+    let gets = 0;
+    const db = memoryDb({}, { onGet: () => { if (++gets === 1) legacy.setItem(STORAGE_KEY, named('v2 latest edit')); } });
+    await openStartup(db, legacy);
+    expect(legacy.data.get(STORAGE_KEY)).toBe(named('v2 latest edit'));
+    // 다음 실행에서 복구본 목록으로 옮겨져 앱에서 받을 수 있다.
+    const next = await openStartup(db, legacy);
+    expect(next.recovery).toContain(named('v2 latest edit'));
   });
 
   it('falls back to localStorage with a notice when IndexedDB cannot be opened', async () => {

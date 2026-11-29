@@ -7,8 +7,8 @@
 - `persist-autosave` 편집이 IndexedDB `canvas-studio-docs`(저장소 `docs`, 키 `canvas-studio-v1`)에 저장되고 새로 고침 뒤 다시 읽힌다. IndexedDB를 쓸 수 없는 브라우저에서는 알림과 함께 localStorage `canvas-studio-v1`에 저장한다.
 - `persist-json-save` JSON 저장이 `<문서 이름>.json`을 내려준다(version·pages가 있는 문서).
 - `persist-reopen` 내려받은 JSON을 열기로 다시 열 수 있다.
-- `persist-recovery` 자동 저장본을 못 읽으면 복구본(키 `canvas-studio-v1.recovery`)을 남기고 샘플로 시작한다. 상태 표시줄에 `복구본 다운로드`가 뜬다(여정 없음, `app/tests/storage.test.ts`와 PR-7 lane 스크립트가 다룸).
-- `persist-migrate` 예전 버전이 localStorage에 남긴 저장본은 처음 실행 때 IndexedDB로 옮기고 localStorage에서 지운다. IndexedDB에 이미 다른 저장본이 있으면 복구본으로 옮기고, 그 자리도 차 있으면 localStorage에 그대로 둔다.
+- `persist-recovery` 자동 저장본을 못 읽으면 복구본 목록(키 `canvas-studio-v1.recovery`, 원문들의 JSON 배열. 예전 버전이 남긴 원문 하나도 첫 항목으로 읽는다)에 더하고 샘플로 시작한다. 상태 표시줄에 `복구본 다운로드`(여럿이면 `(N개)`, zip 하나)가 뜬다(여정 없음, `app/tests/storage.test.ts`와 PR-7 lane 스크립트가 다룸).
+- `persist-migrate` 예전 버전이 localStorage에 남긴 저장본은 처음 실행 때 IndexedDB로 옮기고 localStorage에서 지운다. IndexedDB에 이미 다른 저장본이 있으면 복구본 목록에 더한다. 모든 쓰기가 끝난 뒤에만, 그리고 그 사이 다른 탭이 값을 바꾸지 않았을 때만 localStorage를 지운다. 중간에 IndexedDB가 실패하면 localStorage는 그대로이고 localStorage로 물러난다.
 
 ## How to get to it (user POV)
 
