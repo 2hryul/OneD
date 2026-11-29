@@ -1,6 +1,6 @@
 ---
 name: verify-canvas-studio
-description: Canvas Studio 웹 편집기(app/, Vite + React)를 설치된 Edge/Chrome으로 사용자처럼 몰아 동작을 증명한다. JSON 열기, 저장 뒤 새로 고침, React 코드 zip 내보내기, .fig 가져오기를 바꿨거나 "실제 앱에서 되는지" 보여야 할 때 쓴다. 스크린샷·내려받은 파일·localStorage 값을 .verify-evidence/에 남긴다.
+description: Canvas Studio 웹 편집기(app/, Vite + React)를 설치된 Edge/Chrome으로 사용자처럼 몰아 동작을 증명한다. JSON 열기, 저장 뒤 새로 고침, React 코드 zip 내보내기, .fig 가져오기를 바꿨거나 "실제 앱에서 되는지" 보여야 할 때 쓴다. 스크린샷·내려받은 파일·자동 저장본 값을 .verify-evidence/에 남긴다.
 ---
 
 # verify-canvas-studio
@@ -65,7 +65,7 @@ Node 20 이상, `app/node_modules/vite`, 하네스의 `playwright-core`, Edge/Ch
 | 코드 창 | `.code-modal`, 제목 `header strong`(`<이름>.tsx · <이름>.css`), `getByRole('button', { name: /^zip 받기/ })` |
 | .fig 가져오기 창 | `.import-modal`(글자 `Figma 프레임 가져오기`), 프레임 `select`, node-id `input`, `getByRole('button', { name: '가져오기', exact: true })` |
 | 가져오기 보고서 | `.report-modal` |
-| 자동 저장본 | `localStorage['canvas-studio-v1']`(문서 JSON). 이미지는 IndexedDB |
+| 자동 저장본 | IndexedDB `canvas-studio-docs` 저장소 `docs`의 키 `canvas-studio-v1`(문서 JSON 문자열). IndexedDB를 못 쓰면 `localStorage['canvas-studio-v1']`. `harness/lib.mjs`의 `readAutosave(page)`가 둘 다 본다. 이미지는 IndexedDB `canvas-studio-assets` |
 
 새 여정이 필요하면 `harness/run.mjs`의 `journeys` 객체에 함수를 하나 더하고, 같은 내용으로 `features/`에 파일을 만든다. 손으로 확인만 할 때는 Claude 앱의 브라우저 창으로 같은 선택자를 따라가도 되지만, 증거는 스크립트 실행으로 남긴다.
 
@@ -81,7 +81,7 @@ Node 20 이상, `app/node_modules/vite`, 하네스의 `playwright-core`, Edge/Ch
 증명 기준:
 
 - 실제 사용자 경로만 쓴다. 앱 상태를 `page.evaluate`로 바꾸지 않는다. `evaluate`는 저장된 값을 **읽을 때만** 쓴다(자동 저장본 확인).
-- 화면만 보지 않는다. 부수 효과도 함께 확인한다: 내려받은 파일의 내용, zip 항목과 TSX 글자, localStorage 자동 저장본, 새로 고침 뒤 다시 읽은 값.
+- 화면만 보지 않는다. 부수 효과도 함께 확인한다: 내려받은 파일의 내용, zip 항목과 TSX 글자, 자동 저장본, 새로 고침 뒤 다시 읽은 값.
 - 페이지 콘솔 오류와 4xx/5xx 응답이 있으면 실패다. 예외는 앱에 favicon이 없어 생기는 `/favicon.ico` 404 한 건뿐이다.
 - 목(mock)은 쓰지 않는다. 앱은 네트워크 없이 로컬에서 돈다.
 - 결과를 보고할 때 `summary.json`의 `result`와 스크린샷 경로를 함께 적는다. 다른 여정이 통과했다고 건너뛴 여정을 통과로 보고하지 않는다.

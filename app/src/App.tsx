@@ -37,7 +37,7 @@ import { AssetsPanel } from './assetsPanel';
 import { ComponentSection, TokenSection, type PropActions } from './componentPanels';
 import { addComponentProp, propOwner, removeComponentProp, setInstanceProp, updateComponentProp } from './componentProps';
 import { applyToken, combineAsVariants, createComponent, createInstance, detachInstance, resetOverrides, switchVariant } from './components';
-import { loadStoredDocument, readRecovery, saveStoredDocument } from './storage';
+import { autosaver, type Startup } from './storage';
 import { PrototypeLinks, PrototypePanel } from './prototypePanels';
 import { startScreen } from './prototype';
 import { Viewer } from './viewer';
@@ -163,9 +163,9 @@ function fixSizingOnResize(doc: DesignDocument, pageId: string, node: DesignNode
   return updateShape(doc, pageId, node.id, { item: cleanItem({ ...node.item, h, v }) });
 }
 
-export function App(): JSX.Element {
-  const [startup] = useState(() => loadStoredDocument(localStorage));
-  const [recovery] = useState(() => readRecovery(localStorage));
+export function App({ startup }: { startup: Startup }): JSX.Element {
+  const recovery = startup.recovery;
+  const [save] = useState(() => autosaver(startup.store));
   const [doc, setDocState] = useState<DesignDocument>(startup.document);
   const [saveFailed, setSaveFailed] = useState(false);
   const docRef = useRef(doc);
@@ -371,10 +371,14 @@ export function App(): JSX.Element {
   }, [setDoc, collab.session]);
 
   const persist = useCallback((current: DesignDocument): void => {
-    const saved = saveStoredDocument(localStorage, current);
-    setSaveFailed(!saved);
-    if (!saved) setNotice('자동 저장 공간이 부족합니다. JSON 저장으로 파일을 보관하세요.');
-  }, []);
+    // 공유 파일은 서버에 저장된다. 로컬 자동 저장본에 쓰면 공유 전 내 문서를 덮어쓰므로 쓰지 않는다.
+    if (collab.file) return;
+    void save(current).then((saved) => {
+      if (saved === null) return;
+      setSaveFailed(!saved);
+      if (!saved) setNotice(startup.store.kind === 'none' ? '이 브라우저는 저장소를 막아 자동 저장하지 않습니다. JSON 저장으로 파일을 보관하세요.' : '자동 저장 공간이 부족합니다. JSON 저장으로 파일을 보관하세요.');
+    });
+  }, [save, collab.file, startup.store]);
 
   useEffect(() => {
     // 드래그 중에는 포인터가 움직일 때마다 문서가 바뀐다. 전체 문서를 매번 직렬화하지 않고 드래그가 끝날 때 한 번 저장한다.

@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { APP_DIR, REPO_DIR } from './lib.mjs';
+import { APP_DIR, REPO_DIR, readAutosave } from './lib.mjs';
 import { countDiff, extractZip, frameKey, judgeTargets } from './quality-metrics.mjs';
 
 const WIDTHS = [1440, 768, 375];
@@ -163,13 +163,11 @@ async function editorPass(browser, url, file, frame, dir) {
     await modal.waitFor({ state: 'detached', timeout: 120_000 });
     const report = page.locator('.report-modal');
     if (await report.isVisible().catch(() => false)) await report.getByRole('button', { name: '닫기' }).last().click();
-    const rootId = await page.evaluate(async (id) => {
-      for (let tries = 0; tries < 40; tries++) {
-        try { const doc = JSON.parse(localStorage.getItem('canvas-studio-v1') ?? 'null'); if (doc?.name?.endsWith(`(${id})`)) return doc.pages[0].children[0]; } catch { /* 아직 저장 전 */ }
-        await new Promise((r) => setTimeout(r, 250));
-      }
-      return null;
-    }, frame.id);
+    let rootId = null;
+    for (let tries = 0; tries < 40 && !rootId; tries++) {
+      try { const doc = JSON.parse((await readAutosave(page)) ?? 'null'); if (doc?.name?.endsWith(`(${frame.id})`)) rootId = doc.pages[0].children[0]; } catch { /* 아직 저장 전 */ }
+      if (!rootId) await page.waitForTimeout(250);
+    }
     if (!rootId) throw new Error('가져온 문서가 자동 저장소에 없습니다');
     // 가져오면 루트가 선택된다. 코드 창 → zip 받기.
     await page.getByRole('button', { name: 'React 코드' }).click();
