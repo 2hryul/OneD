@@ -261,7 +261,8 @@ export function App(): JSX.Element {
     const ready = exportTsx(doc, page.id, selected.id, { assetFile, hasAsset: (assetId) => codeAssets.has(assetId) });
     const files: ZipEntry[] = ready.files.map((file) => ({ path: file.path, data: file.data }));
     const missing = ready.missingAssets;
-    for (const id of ready.assets) { const record = codeAssets.get(id); if (record) files.push({ path: `assets/${assetFile(id)}`, data: record.bytes }); }
+    // 그림은 코드가 import하는 이름(레이어 이름-해시 앞 6자.확장자)으로 넣는다.
+    for (const id of ready.assets) { const record = codeAssets.get(id); if (record) files.push({ path: `assets/${ready.assetFiles[id] ?? assetFile(id)}`, data: record.bytes }); }
     try {
       downloadBlob(`${exported.name}.zip`, new Blob([createZip(files)], { type: 'application/zip' }));
       setNotice(missing.length ? `zip을 받았습니다(파일 ${files.length}개). 그림 ${missing.length}개는 저장소에 없어 빈 자리로 냈습니다.` : `zip을 받았습니다(파일 ${files.length}개).`);

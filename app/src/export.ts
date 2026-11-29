@@ -8,6 +8,8 @@ import { inferFlow, type FlowMargin } from './flowInfer';
 import { cssText, declarations, kebab, tokenCss, tokenVars, typographyVar, uniqueIn, withTokens, type CssRule, type Style, type TokenVars } from './exportCss';
 import { nodesToSvg } from './svgExport';
 import { safeUrl } from './prototype';
+import { fontsCss } from './webFonts';
+import { glyphKey } from './glyphs';
 import { altText, boxElement, cleanName, controlState, fieldControl, fieldKind, firstText, hasRole, headingElement, headingLevels, inputElement, isIcon, selectBox, textElement, VISUALLY_HIDDEN, type ControlState, type Element, type FieldKind, type HeadingLevel } from './exportMarkup';
 
 const JUSTIFY_CSS = { start: 'flex-start', center: 'center', end: 'flex-end', 'space-between': 'space-between' } as const;
@@ -21,7 +23,8 @@ export interface ExportFile { path: string; data: string }
  * files는 프로젝트에 넣을 형태로 나눈 파일들이다(화면 파일, components/컴포넌트별 TSX·CSS, components/index.ts, tokens.css).
  * assets는 코드와 CSS가 쓰는 그림 id 목록이다(묶어 받기용). missingAssets는 디자인이 쓰지만 파일이 없어 빈 자리(체크무늬)로 낸 그림 id다.
  */
-export interface ExportResult { name: string; code: string; css: string; cssFile: string; assets: string[]; missingAssets: string[]; files: ExportFile[] }
+/** assetFiles는 코드가 쓰는 그림 id → assets 폴더 안의 파일 이름이다. zip은 그림을 이 이름으로 넣는다. */
+export interface ExportResult { name: string; code: string; css: string; cssFile: string; assets: string[]; assetFiles: Record<string, string>; missingAssets: string[]; files: ExportFile[] }
 
 /**
  * assetFile: 그림 id → assets 폴더 안의 파일 이름(확장자 포함). 없으면 id를 그대로 쓴다.
@@ -35,10 +38,6 @@ function identifier(name: string): string {
   return /^[A-Za-z]/.test(result) ? result : `Design${result}`;
 }
 
-function propertyName(node: DesignNode, index: number): string {
-  const name = identifier(node.name);
-  return `${name[0]!.toLowerCase()}${name.slice(1)}${index}`;
-}
 
 /** 디자인 도구가 붙인 기본 이름(Frame 12, Group, Rectangle 3, Auto layout 등). 클래스 이름으로 쓰면 뜻이 없다. */
 const GENERIC_LAYER = /^(frame|group|rectangle|rect|ellipse|vector|line|polygon|star|union|subtract|intersect|intersection|exclude|layer|text|auto-layout|container|div|instance|component|shape|image|img|bounding-box|mask|path|el)?(-copy)?(-\d+)*$/;
@@ -236,7 +235,10 @@ function styleFor(node: DesignNode, parent: DesignNode | null, hints: StyleHints
   const turns = [degrees ? `rotate(${degrees}deg)` : '', isFlipped(relative) ? 'scaleX(-1)' : ''].filter(Boolean);
   if (turns.length) style.transform = turns.join(' ');
   if (node.type === 'text') {
-    Object.assign(style, textCss(node), { display: 'flex', flexDirection: 'column', whiteSpace: 'pre-wrap' });
+    // Figma의 자동 폭 글자(Auto width)는 줄을 바꾸지 않는다. 브라우저 글꼴이 1~2px 넓게 그려져도 디자인 폭에서 한 줄을 지킨다
+    // (디자인 폭보다 좁은 화면에서는 줄을 바꾸도록 미디어 규칙이 되돌린다). 고정 폭 글자는 상자보다 긴 낱말(공백 없는 URL·더미 글자)을
+    // Figma처럼 낱말 안에서 바꾼다.
+    Object.assign(style, textCss(node), { display: 'flex', flexDirection: 'column', ...(autoWidthText(node) ? { whiteSpace: 'pre' } : { whiteSpace: 'pre-wrap', overflowWrap: 'break-word' }) });
     style.fontSize = node.fontSize ?? 18;
     if (node.fontFamily) style.fontFamily = fontStack(node.fontFamily);
     // 제목 요소의 기본 굵기(bold)를 이기도록 보통 굵기도 적는다.
@@ -403,11 +405,29 @@ interface ExportState {
   images: Map<string, string>; assets: Set<string>; missing: Set<string>; assetFile: (assetId: string) => string; hasAsset: (assetId: string) => boolean; usesId: boolean;
   flow: { margins: ReadonlyMap<string, FlowMargin>; inferred: ReadonlySet<string>; zIndex: ReadonlyMap<string, number>; gutters: ReadonlySet<string> };
   illustrations: ReadonlySet<string>; generated: Map<string, { file: string; data: string }>;
+  /** 그림 id → 사람이 읽는 파일 이름(레이어 이름-해시 앞 6자.확장자). 처음 쓴 도형의 이름으로 정한다. */
+  assetNames: Map<string, string>;
 }
 
 /** 내보내기가 만든 파일(일러스트 SVG)을 가리키는 그림 키. 저장소 그림 id와 섞이지 않게 앞에 붙인다. */
 const GENERATED = 'generated:';
-const assetPath = (state: ExportState, key: string): string => (key.startsWith(GENERATED) ? key.slice(GENERATED.length) : state.assetFile(key));
+const assetPath = (state: ExportState, key: string): string => (key.startsWith(GENERATED) ? key.slice(GENERATED.length) : state.assetNames.get(key) ?? state.assetFile(key));
+
+/**
+ * 그림 파일 이름을 정한다. 'burger-photoroom-213f8d.png'처럼 레이어 이름과 그림 id(내용 해시) 앞 6자다.
+ * 레이어 이름에 뜻이 없으면(Rectangle 3, 한글만 등) image다. 확장자는 assetFile이 준 이름의 것을 쓴다.
+ */
+function nameAsset(state: ExportState, assetId: string, node: DesignNode): void {
+  if (assetId.startsWith(GENERATED) || state.assetNames.has(assetId)) return;
+  const ext = /\.[a-z0-9]+$/i.exec(state.assetFile(assetId))?.[0] ?? '';
+  const base = meaningfulName(node) ?? 'image';
+  const hash = assetId.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+  const taken = new Set(state.assetNames.values());
+  let file = `${base}-${hash.slice(0, 6)}${ext}`;
+  for (let length = 8; taken.has(file) && length <= hash.length; length += 2) file = `${base}-${hash.slice(0, length)}${ext}`;
+  for (let n = 2; taken.has(file); n++) file = `${base}-${hash.slice(0, 6)}-${n}${ext}`;
+  state.assetNames.set(assetId, file);
+}
 
 /**
  * 일러스트로 볼 최소 도형 수와 최소 크기. 이보다 적거나 작은 아이콘(24px 등)은 인라인 svg가 색을 바꾸기 쉬워 그대로 둔다.
@@ -623,6 +643,44 @@ function iconLabel(context: RenderContext, node: DesignNode): string | undefined
   return child && meaningfulName(child) ? cleanName(child.name) : undefined;
 }
 
+/**
+ * 디자인에서 한 줄인 글자. Figma 자동 폭(Auto width, 가로 크기 규칙 auto)이거나, 줄바꿈 문자가 없고 상자 높이가 한 줄인 글자다.
+ * 브라우저는 마지막 글자 뒤에도 자간을 더하고 글꼴을 1px 안팎 넓게 그려 상자 폭에서 줄이 바뀌곤 한다(MENU → MEN / U).
+ */
+function autoWidthText(node: DesignNode): boolean {
+  if (node.type !== 'text') return false;
+  if (node.item?.h === 'auto') return true;
+  if ((node.text ?? '').includes('\n')) return false;
+  const size = node.fontSize ?? 18;
+  const lineHeight = node.lineHeight ?? size * 1.2;
+  // Figma가 저장한 글리프 윤곽이 지금 글자와 맞으면 그 세로 범위로 줄 수를 본다. 상자 높이는 고정 높이 상자에서 줄 수와 다를 수 있다
+  // (RS. 150은 높이 50px 상자에 한 줄). 한 줄의 범위는 글자 높이 안팎이고, 두 줄이면 줄 높이 + 대문자 높이 이상이다.
+  if (node.glyphs && node.glyphs.key === glyphKey(node)) {
+    const extent = glyphExtent(node.glyphs);
+    if (extent !== null) return extent < Math.max(lineHeight, size) + size * 0.4;
+  }
+  return node.height < lineHeight * 1.5;
+}
+
+/** 글리프 윤곽 경로의 세로 범위. 경로가 길어 한 번만 읽는다(글리프 객체는 흐름 배치 복사본과 원본이 같이 쓴다). */
+const glyphExtents = new WeakMap<object, number | null>();
+function glyphExtent(glyphs: NonNullable<DesignNode['glyphs']>): number | null {
+  const cached = glyphExtents.get(glyphs);
+  if (cached !== undefined) return cached;
+  let min = Infinity;
+  let max = -Infinity;
+  let index = 0;
+  for (const match of glyphs.d.matchAll(/-?\d+(?:\.\d+)?/g)) {
+    if (index++ % 2 === 1) { const y = Number(match[0]); if (y < min) min = y; if (y > max) max = y; }
+  }
+  const extent = max >= min ? max - min : null;
+  glyphExtents.set(glyphs, extent);
+  return extent;
+}
+
+/** 줄을 바꾸게 되돌리는 글자 스타일. */
+const WRAP: Style = { whiteSpace: 'pre-wrap', overflowWrap: 'break-word' };
+
 /** 좁은 화면 기준. 태블릿 세로 폭(768px)보다 좁으면 가로 배치를 세로로 쌓는다. */
 const NARROW_MEDIA = '(max-width: 767px)';
 
@@ -635,7 +693,8 @@ const NARROW_MEDIA = '(max-width: 767px)';
  */
 function stackOnNarrow(node: DesignNode, style: Style, context: RenderContext): Style | null {
   const { flow } = context.state;
-  const narrow: Style = {};
+  // 자동 폭 글자도 좁은 화면에서는 줄을 바꾼다(한 줄로 두면 화면 밖으로 나간다).
+  const narrow: Style = autoWidthText(node) ? { ...WRAP } : {};
   const margin = flow.margins.get(node.id);
   if (margin && ((margin.axis === 'row' && margin.main) || (margin.axis === 'column' && margin.cross))) narrow.marginLeft = 0;
   if (margin?.axis === 'column' && margin.cross && typeof style.maxWidth === 'string') narrow.maxWidth = '100%';
@@ -694,7 +753,8 @@ function addRule(context: RenderContext, className: string, node: DesignNode, pa
   const hints: StyleHints = { fluid: root && context.fluid, control: element.tag === 'input' || element.tag === 'textarea', flowParent: Boolean(parent && state.flow.inferred.has(parent.id)), asset: (id) => {
     if (!state.hasAsset(id)) { state.missing.add(id); return null; }
     state.assets.add(id);
-    return state.assetFile(id);
+    nameAsset(state, id, node);
+    return assetPath(state, id);
   } };
   const style: Style = { ...element.reset, ...styleFor(node, parent, hints), ...extra };
   flowSpacing(state, node, parent, style);
@@ -725,7 +785,7 @@ function addRule(context: RenderContext, className: string, node: DesignNode, pa
   const designWidth = context.page.objects[context.rootId]?.width ?? 0;
   // 디자인 폭이 768px 이하면 좁은 화면 규칙이 같은 구간을 맡으므로 따로 내지 않는다.
   if (!context.component && parent && state.flow.inferred.has(parent.id) && !node.item?.absolute && typeof final.height === 'number' && designWidth > 768) {
-    const relaxed: Style = element.tag === 'img' ? { height: 'auto', aspectRatio: `${round(node.width)} / ${round(node.height)}` } : node.type === 'text' || node.layout ? { height: 'auto', minHeight: final.height } : {};
+    const relaxed: Style = element.tag === 'img' ? { height: 'auto', aspectRatio: `${round(node.width)} / ${round(node.height)}` } : node.type === 'text' || node.layout ? { height: 'auto', minHeight: final.height, ...(autoWidthText(node) ? WRAP : {}) } : {};
     if (Object.keys(relaxed).length) context.rules.push({ selector: `.${className}`, style: relaxed, media: `(max-width: ${Math.ceil(designWidth) - 1}px)` });
   }
   const stacked = stackOnNarrow(node, final, context);
@@ -743,9 +803,10 @@ function openAttrs(className: string, root: boolean, attrs: string[], rootAttrs:
 }
 
 /** img 요소의 src. 그림은 파일 맨 위에서 import한다(번들러가 경로와 캐시 이름을 처리한다). */
-function imageSource(context: RenderContext, assetId: string): string {
+function imageSource(context: RenderContext, assetId: string, node: DesignNode): string {
   const { state } = context;
   if (!assetId.startsWith(GENERATED)) state.assets.add(assetId);
+  nameAsset(state, assetId, node);
   context.owner.images.add(assetId);
   const existing = state.images.get(assetId);
   if (existing) return `src={${existing}}`;
@@ -795,7 +856,7 @@ function renderNode(node: DesignNode, parent: DesignNode | null, depth: number, 
   const clicks = root ? [] : clickAttrs(context, node, element.tag);
   // URL 연결이 있는 링크는 빈 href 대신 연결 주소를 쓴다.
   const own = clicks.some((attr) => attr.startsWith('href=')) ? element.attrs.filter((attr) => attr !== 'href="#"') : element.attrs;
-  const attrs = [...(element.assetId ? [imageSource(context, element.assetId)] : []), ...own, ...clicks];
+  const attrs = [...(element.assetId ? [imageSource(context, element.assetId, node)] : []), ...own, ...clicks];
   const described = context.field?.described.get(node.id);
   if (described) attrs.unshift(`id={\`\${fieldId}-${described}\`}`);
   const list = !masking && isList(context, node, element);
@@ -888,6 +949,13 @@ function spanRuns(node: DesignNode, className: string, context: RenderContext): 
     if (run.span.fontSize !== undefined) style.fontSize = run.span.fontSize;
     if (run.span.fontWeight !== undefined) style.fontWeight = run.span.fontWeight;
     if (run.span.fontFamily) style.fontFamily = fontStack(run.span.fontFamily);
+    // 구간의 글꼴·굵기도 fonts.css가 불러오도록 쓰인 글꼴 목록에 넣는다(굵기만 바꾼 구간은 도형 글꼴의 그 굵기다).
+    const family = run.span.fontFamily ?? node.fontFamily;
+    if (family && (run.span.fontFamily || run.span.fontWeight !== undefined)) {
+      const weights = context.state.vars.families.get(family) ?? new Set<number>();
+      weights.add(run.span.fontWeight ?? node.fontWeight ?? 400);
+      context.state.vars.families.set(family, weights);
+    }
     if (run.span.color) style.color = run.span.color;
     context.rules.push({ selector: `.${runClass}`, style: withTokens(style, { ...node, tokens: undefined }, context.state.vars) });
     return `<span className="${runClass}">{${JSON.stringify(run.text)}}</span>`;
@@ -1338,7 +1406,7 @@ export function exportTsx(doc: DesignDocument, pageId: string, selectedId: strin
   const page = doc.pages.find((item) => item.id === pageId);
   const root = page?.objects[selectedId];
   if (!page || !root) throw new Error('Select a node to export');
-  const state: ExportState = { doc, plans: new Map(), names: new Set(), classes: new Set(), rules: [], vars: tokenVars(doc), images: new Map(), assets: new Set(), missing: new Set(), assetFile: options.assetFile ?? ((id) => id), hasAsset: options.hasAsset ?? (() => true), usesId: false, flow: { margins: new Map(), inferred: new Set(), zIndex: new Map(), gutters: new Set() }, illustrations: new Set(), generated: new Map() };
+  const state: ExportState = { doc, plans: new Map(), names: new Set(), classes: new Set(), rules: [], vars: tokenVars(doc), images: new Map(), assets: new Set(), missing: new Set(), assetFile: options.assetFile ?? ((id) => id), hasAsset: options.hasAsset ?? (() => true), usesId: false, flow: { margins: new Map(), inferred: new Set(), zIndex: new Map(), gutters: new Set() }, illustrations: new Set(), generated: new Map(), assetNames: new Map() };
   const componentId = root.componentId ?? (root.componentSet ? Object.values(doc.components).find((item) => item.setId === root.id)?.id : undefined);
   if (componentId && (root.mainInstance || root.componentSet)) {
     const plan = ensurePlan(state, componentId);
@@ -1349,7 +1417,8 @@ export function exportTsx(doc: DesignDocument, pageId: string, selectedId: strin
   const owner: Owner = { name, uses: new Set(), images: new Set(), usesId: false };
   const hidden = hiddenIn(page, selectedId);
   const texts = walkPage(page, [selectedId]).filter((node) => node.type === 'text' && !hidden.has(node.id) && !(node.id !== selectedId && insideInstanceBelow(page, node, selectedId)));
-  const props = new Map(texts.map((node, index) => [node.id, screenPropName(node, index)]));
+  const taken = new Set<string>(LOCAL_NAMES);
+  const props = new Map(texts.map((node) => [node.id, uniqueProp(taken, screenPropBase(node))]));
   // 오토 레이아웃이 없는 프레임·그룹은 흐름 배치로 바꿔 낸다(좁은 화면에서 줄바꿈·세로 쌓기가 되도록). 인스턴스 안은 컴포넌트가 따로 낸다.
   // 일러스트(도형이 많고 글·그림이 없는 묶음)는 SVG 파일 하나로 내므로 흐름 배치도 안쪽을 건드리지 않는다.
   state.illustrations = findIllustrations(page, selectedId, hidden);
@@ -1364,11 +1433,30 @@ export function exportTsx(doc: DesignDocument, pageId: string, selectedId: strin
   return result(state, name, { owner, code: own });
 }
 
-/** 화면 글자 prop 이름. 글 내용이 이름인 레이어는 역할(title, text) 이름에 순번을 붙인다. */
-function screenPropName(node: DesignNode, index: number): string {
-  const name = meaningfulName(node);
-  const base = propertyName({ ...node, name: name ?? (looksLikeTitle(node) ? 'title' : 'text') }, index);
-  return RESERVED.has(base) || LOCAL_NAMES.includes(base) ? `${base}Text` : base;
+/** 가격 글자(Rs 150, $9.99, 12,000원). 이름보다 이 역할이 prop 이름으로 낫다. */
+const PRICE = /^(?:(?:rs\.?|₹|\$|€|£|¥|₩|usd|krw)\s*\d[\d.,]*|\d[\d.,]*\s*(?:원|won|usd|krw|\$|€))$/i;
+
+/**
+ * 화면 글자 prop 이름의 바탕. 가격이면 price, 뜻 있는 짧은 레이어 이름(세 단어까지)이면 그 이름,
+ * 짧은 영문 글 내용(버튼 글자 Order Now 등)이면 그 내용, 아니면 역할(title, text)이다.
+ */
+function screenPropBase(node: DesignNode): string {
+  const text = (node.text ?? '').trim();
+  if (PRICE.test(text)) return 'price';
+  const camel = (value: string): string => { const name = identifier(value); return `${name[0]!.toLowerCase()}${name.slice(1)}`; };
+  const named = meaningfulName(node);
+  if (named && named.replace(/-/g, '').length >= 2 && named.split('-').length <= 3) return camel(named);
+  if (/^[A-Za-z][A-Za-z0-9 '’&-]{1,23}$/.test(text) && text.split(/\s+/).length <= 3) return camel(text);
+  return looksLikeTitle(node) ? 'title' : 'text';
+}
+
+/** 겹칠 때만 번호를 붙인 prop 이름(title, title2, …). 예약어와 컴포넌트 안 지역 이름은 Text를 붙여 피한다. */
+function uniqueProp(taken: Set<string>, base: string): string {
+  const start = RESERVED.has(base) || LOCAL_NAMES.includes(base) ? `${base}Text` : base;
+  let name = start;
+  for (let n = 2; taken.has(name); n++) name = `${start}${n}`;
+  taken.add(name);
+  return name;
 }
 
 function looksLikeTitle(node: DesignNode): boolean {
@@ -1389,7 +1477,8 @@ function result(state: ExportState, name: string, screen?: { owner: Owner; code:
   const cssFile = `${name}.css`;
   const images = [...state.images].map(([assetId, variable]) => `import ${variable} from './assets/${assetPath(state, assetId)}';`);
   const code = [reactImport(state.usesId), `import './${cssFile}';`, ...images, '', ...(screen?.code ?? []), ...[...state.plans.values()].flatMap((plan) => plan.code)].join('\n');
-  return { name, code, css: cssText(state.rules, state.vars), cssFile, assets: [...state.assets], missingAssets: [...state.missing], files: splitFiles(state, screen) };
+  const assetFiles = Object.fromEntries([...state.assets].map((id) => [id, assetPath(state, id)]));
+  return { name, code, css: cssText(state.rules, state.vars), cssFile, assets: [...state.assets], assetFiles, missingAssets: [...state.missing], files: splitFiles(state, screen) };
 }
 
 /**
@@ -1399,7 +1488,8 @@ function result(state: ExportState, name: string, screen?: { owner: Owner; code:
  */
 function splitFiles(state: ExportState, screen?: { owner: Owner; code: string[] }): ExportFile[] {
   const tokens = tokenCss(state.vars);
-  const files: ExportFile[] = tokens.length ? [{ path: 'tokens.css', data: `${tokens.join('\n\n')}\n` }] : [];
+  const fonts = fontsCss(state.vars.families);
+  const files: ExportFile[] = [...(fonts ? [{ path: 'fonts.css', data: fonts }] : []), ...(tokens.length ? [{ path: 'tokens.css', data: `${tokens.join('\n\n')}\n` }] : [])];
   const plans = [...state.plans.values()];
   for (const plan of plans) files.push(...ownerFiles(state, plan.owner, plan.code, 'components/', '../', './'));
   if (screen) files.push(...ownerFiles(state, screen.owner, screen.code, '', './', './components/'));
@@ -1416,7 +1506,9 @@ function ownerFiles(state: ExportState, owner: Owner, code: string[], folder: st
   const css = rules.length ? cssText(rules, state.vars, { tokens: false }).replaceAll('url("./assets/', `url("${up}assets/`) : '';
   const imports = [
     reactImport(owner.usesId),
-    ...(state.vars.declarations.length || state.vars.families.size ? [`import '${up}tokens.css';`] : []),
+    // 글꼴을 먼저 불러온다. fonts.css의 @import는 번들된 CSS 맨 앞에 와야 한다.
+    ...(state.vars.families.size ? [`import '${up}fonts.css';`] : []),
+    ...(state.vars.declarations.length ? [`import '${up}tokens.css';`] : []),
     ...[...owner.uses].map((used) => `import { ${used} } from '${components}${used}';`),
     ...[...owner.images].map((assetId) => `import ${state.images.get(assetId)} from '${up}assets/${assetPath(state, assetId)}';`),
     ...(css ? [`import './${owner.name}.css';`] : [])

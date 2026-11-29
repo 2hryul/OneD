@@ -67,7 +67,7 @@ describe('semantic tags', () => {
     expect(code).toContain('<h1 className="login-form__title">');
     expect(code).toContain('<label className="login-form__label">');
     // 화면 입력란은 값 prop과 바뀜 콜백을 받는다(값을 주지 않으면 브라우저가 값을 가진다).
-    expect(code).toMatch(/<label className="login-form__input">\s*<input className="login-form__placeholder" type="text" value=\{enterEmailValue\} onChange=\{\(event\) => onEnterEmailChange\?\.\(event\.target\.value\)\} placeholder=\{placeholder\d+ \?\? "Enter email"\} \/>\s*<\/label>/);
+    expect(code).toMatch(/<label className="login-form__input">\s*<input className="login-form__placeholder" type="text" value=\{enterEmailValue\} onChange=\{\(event\) => onEnterEmailChange\?\.\(event\.target\.value\)\} placeholder=\{placeholder \?\? "Enter email"\} \/>\s*<\/label>/);
     expect(code).toContain('  enterEmailValue?: string;\n  onEnterEmailChange?: (value: string) => void;');
     expect(code).toContain('type="password" value={enterPasswordValue} onChange={(event) => onEnterPasswordChange?.(event.target.value)} placeholder={placeholder');
     expect(code).toMatch(/<button className="login-form__button-primary" type="button">\s*<span className="login-form__button-label">/);
@@ -101,7 +101,8 @@ describe('semantic tags', () => {
   it('exports an image-only rectangle as img with alt text', () => {
     const doc = add(sampleDocument(), { id: 'photo', type: 'rectangle', name: 'Hero photo', parentId: 'frame-1', x: 0, y: 0, width: 100, height: 80, fills: [{ type: 'image', assetId: 'abc123', fit: 'fill' }] });
     const { code, css } = exportTsx(doc, PAGE, 'frame-1');
-    expect(code).toContain("import imageSrc1 from './assets/abc123';");
+    // 그림 파일 이름은 레이어 이름과 그림 id(내용 해시) 앞 6자다.
+    expect(code).toContain("import imageSrc1 from './assets/hero-photo-abc123';");
     expect(code).toContain('<img className="landing-page__hero-photo" src={imageSrc1} alt="Hero photo" />');
     expect(rule(css, 'landing-page__hero-photo')).toContain('object-fit: cover;');
     expect(rule(css, 'landing-page__hero-photo')).not.toContain('background');
@@ -117,7 +118,8 @@ describe('semantic tags', () => {
     expect(result.assets).toEqual(['here']);
     const files = result.files.map((file) => file.data).join('\n');
     expect(files).not.toMatch(/assets\/gone/);
-    expect(files).toContain("from './assets/here';");
+    expect(files).toContain("from './assets/logo-here';");
+    expect(result.assetFiles).toEqual({ here: 'logo-here' });
     // img 대신 그림 역할과 이름이 있는 빈 자리 상자, 배경은 편집기처럼 체크무늬다.
     expect(result.code).toContain('<div className="landing-page__hero-photo" role="img" aria-label="Hero photo" />');
     expect(rule(result.css, 'landing-page__hero-photo')).toContain('repeating-conic-gradient');
@@ -255,12 +257,13 @@ describe('typography and CSS reuse', () => {
     doc = add(doc, { id: 'rich', type: 'text', name: 'Rich', parentId: 'frame-1', x: 130, y: 30, width: 300, height: 24, fills: solid('#111111'), text: 'Hello world', fontSize: 16, fontWeight: 700, fontFamily: 'Roboto', lineHeight: 24, spans: [{ start: 6, end: 11, color: '#ff0000', fontWeight: 400 }] });
     doc = add(doc, { id: 'twin', type: 'text', name: 'Twin', parentId: 'frame-1', x: 130, y: 60, width: 300, height: 24, fills: solid('#111111'), text: 'Again', fontSize: 16, fontWeight: 700, fontFamily: 'Roboto', lineHeight: 24 });
     const { code, css } = exportTsx(doc, PAGE, 'frame-1');
-    expect(css.startsWith('/* 글꼴: Roboto 700.')).toBe(true);
+    // 한 파일로 낼 때는 글꼴 불러오기가 맨 앞이다(@import는 다른 규칙보다 앞이어야 한다). 구간 굵기 400도 함께 불러온다.
+    expect(css.startsWith("/* 디자인 글꼴: Roboto 400·700 */\n@import url('https://fonts.googleapis.com/css2?family=Roboto:wght@400;700&display=swap');")).toBe(true);
     expect(css).toContain("--font-roboto-16-700: 700 16px/24px 'Roboto', 'DM Sans', Inter, 'Segoe UI', sans-serif;");
     expect(rule(css, 'landing-page__rich')).toContain('font: var(--font-roboto-16-700);');
     expect(rule(css, 'landing-page__twin')).toContain('font: var(--font-roboto-16-700);');
     expect(rule(css, 'landing-page__rich')).not.toContain('font-size');
-    expect(code).toMatch(/\{rich\d+ \?\? <>\{"Hello "\}<span className="landing-page__rich-run">\{"world"\}<\/span><\/>\}/);
+    expect(code).toMatch(/\{rich \?\? <>\{"Hello "\}<span className="landing-page__rich-run">\{"world"\}<\/span><\/>\}/);
     expect(rule(css, 'landing-page__rich-run')).toMatch(/font-weight: 400;\n {2}color: #ff0000;/);
     compiles(code);
   });
@@ -384,7 +387,7 @@ describe('production-ready structure', () => {
     expect(file('tokens.css')).toContain('--brand: #5369f8;');
     expect(file('Screen.tsx')).toContain("import './tokens.css';");
     expect(file('components/Card.tsx')).toContain("import '../tokens.css';");
-    expect(file('components/Card.css')).toContain('url("../assets/bg1")');
+    expect(file('components/Card.css')).toMatch(/url\("\.\.\/assets\/[a-z0-9-]+-bg1"\)/);
     expect(file('components/Card.css')).not.toContain(':root');
   });
 });
@@ -534,5 +537,49 @@ describe('states and prototype links', () => {
     const screen = files.find((file) => file.path === 'Home.tsx')!.data;
     expect(screen).toMatch(/<Button className="home__button" onClick=\{\(event\) => \{ event\.preventDefault\(\); onNavigate\?\.\("Login"\); \}\} \/>/);
     for (const file of files.filter((item) => item.path.endsWith('.tsx'))) compiles(file.data);
+  });
+});
+
+describe('names and one-line text', () => {
+  function namesScreen(): DesignDocument {
+    let doc: DesignDocument = { version: 5, name: 'Names', components: {}, tokens: {}, pages: [{ id: PAGE, name: 'Page 1', children: [], objects: {} }] };
+    doc = add(doc, { id: 'screen', type: 'frame', name: 'Shop', parentId: null, x: 0, y: 0, width: 800, height: 600, fills: solid('#ffffff') });
+    const text = (id: string, name: string, value: string, y: number, patch: Partial<NodeInput> = {}): void => {
+      doc = add(doc, { id, type: 'text', name, parentId: 'screen', x: 40, y, width: 300, height: 24, fills: solid('#111111'), text: value, fontSize: 16, lineHeight: 24, ...patch });
+    };
+    text('logo', 'T', 'Burger Buzz Shop', 20, { fontSize: 32, lineHeight: 40, height: 40 });
+    text('cost', 'Rs 150', 'RS. 150', 80);
+    text('cost2', 'Price tag', '$9.99', 110);
+    text('cta', 'Order Now', 'Order Now', 140);
+    text('ko', '설명', '오늘의 추천 메뉴입니다', 170);
+    text('dup1', 'Label', 'One', 200);
+    text('dup2', 'Label', 'Two', 230);
+    text('para', 'Body', 'First line of a long paragraph that wraps', 260, { height: 72 });
+    doc = add(doc, { id: 'pic1', type: 'rectangle', name: 'Hero', parentId: 'screen', x: 400, y: 20, width: 100, height: 80, fills: [{ type: 'image', assetId: 'aa11bb22cc33', fit: 'fill' }] });
+    doc = add(doc, { id: 'pic2', type: 'rectangle', name: 'Hero', parentId: 'screen', x: 400, y: 120, width: 100, height: 80, fills: [{ type: 'image', assetId: 'ff00ee11dd22', fit: 'fill' }] });
+    doc = add(doc, { id: 'pic3', type: 'rectangle', name: '사진', parentId: 'screen', x: 400, y: 220, width: 100, height: 80, fills: [{ type: 'image', assetId: '123456abcdef', fit: 'fill' }] });
+    return doc;
+  }
+
+  it('names text props by role and content and numbers them only on collisions', () => {
+    const { code } = exportTsx(namesScreen(), PAGE, 'screen');
+    const props = [...code.matchAll(/^ {2}(\w+)\?: string;$/gm)].map((match) => match[1]);
+    // 한 글자 이름(T)은 뜻이 없어 짧은 글 내용으로, 가격은 price, 버튼 글자는 내용, 한글 이름·글은 역할(text), 같은 이름은 둘째부터 번호.
+    expect(props).toEqual(['burgerBuzzShop', 'price', 'price2', 'orderNow', 'text', 'label', 'label2', 'body']);
+    compiles(code);
+  });
+
+  it('names image files after the layer and the first six hash characters', () => {
+    const { assetFiles } = exportTsx(namesScreen(), PAGE, 'screen', { assetFile: (id) => `${id}.png` });
+    expect(assetFiles).toEqual({ aa11bb22cc33: 'hero-aa11bb.png', ff00ee11dd22: 'hero-ff00ee.png', '123456abcdef': 'image-123456.png' });
+  });
+
+  it('keeps one-line text on one line at the design width and lets it wrap on narrow screens', () => {
+    const { css } = exportTsx(namesScreen(), PAGE, 'screen');
+    // 높이가 한 줄인 글자는 줄을 바꾸지 않는다(브라우저 글자가 1px 넓어도 Figma처럼 한 줄).
+    expect(rule(css, 'shop__order-now')).toContain('white-space: pre;');
+    expect(css).toMatch(/@media \(max-width: 767px\) \{[\s\S]*\.shop__order-now \{\n {4}white-space: pre-wrap;\n {4}overflow-wrap: break-word;/);
+    // 여러 줄 상자는 줄을 바꾸고, 상자보다 긴 낱말은 낱말 안에서 바꾼다.
+    expect(rule(css, 'shop__body')).toMatch(/white-space: pre-wrap;\n {2}overflow-wrap: break-word;/);
   });
 });

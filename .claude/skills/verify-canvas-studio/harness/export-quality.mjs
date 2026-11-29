@@ -92,10 +92,30 @@ async function measureExport(page, shotPath, rootShotPath) {
     const elements = [...root.querySelectorAll('*')].filter((el) => !(el instanceof SVGElement) || el.tagName.toLowerCase() === 'svg');
     const outside = elements.filter((el) => { const r = el.getBoundingClientRect(); return r.width > 0 && (r.right > vw + 1 || r.left < -1); }).length;
     const texts = elements.filter((el) => [...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim()));
-    const textOverflow = texts.filter((el) => el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1).length;
+    // 글자 넘침은 줄 상자로 잰다. 가로로 넘치거나, 줄 수 × 줄 높이가 상자보다 크면 넘침이다.
+    // scrollHeight는 줄 높이(예: 100%)보다 큰 글꼴 높이(Lilita One 25px은 위 23 + 아래 6 = 29px)를 넘침으로 세는데,
+    // 그 2px은 줄이 상자에 다 들어가도 생기고 Figma도 같게 그린다. 예전 방식의 수는 textOverflowScroll로 함께 남긴다.
+    // 가로는 마지막 글자 뒤 자간을 뺀다. CSS는 마지막 글자 뒤에도 자간을 더하지만(자간 33px인 Developer는 32px 넘침) 보이는 글자가 없고 Figma 상자 폭에도 없다.
+    const lineOverflow = (el) => {
+      const style = getComputedStyle(el);
+      const trailing = Math.max(0, parseFloat(style.letterSpacing) || 0);
+      if (el.scrollWidth - trailing > el.clientWidth + 1) return true;
+      const lineHeight = parseFloat(style.lineHeight);
+      if (!Number.isFinite(lineHeight)) return el.scrollHeight > el.clientHeight + 1;
+      const tops = new Set();
+      for (const node of el.childNodes) {
+        if (node.nodeType !== 3 && !(node instanceof HTMLElement)) continue;
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        for (const rect of range.getClientRects()) if (rect.width > 0) tops.add(Math.round(rect.top));
+      }
+      return tops.size * lineHeight > el.clientHeight + 1;
+    };
+    const textOverflow = texts.filter(lineOverflow).length;
+    const textOverflowScroll = texts.filter((el) => el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1).length;
     const tags = {};
     for (const tag of ['h1', 'h2', 'h3', 'input', 'textarea', 'button', 'a', 'img', 'nav', 'header', 'footer']) tags[tag] = root.querySelectorAll(tag).length + (root.tagName.toLowerCase() === tag ? 1 : 0);
-    return { elements: elements.length, outside, outsidePct: elements.length ? Math.round((outside / elements.length) * 1000) / 10 : 0, textOverflow, scrollWidth: document.documentElement.scrollWidth, tags };
+    return { elements: elements.length, outside, outsidePct: elements.length ? Math.round((outside / elements.length) * 1000) / 10 : 0, textOverflow, textOverflowScroll, scrollWidth: document.documentElement.scrollWidth, tags };
   });
   if (shotPath) await page.screenshot({ path: shotPath });
   if (rootShotPath) await page.locator('#root > *').first().screenshot({ path: rootShotPath });
