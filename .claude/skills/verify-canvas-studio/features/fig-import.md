@@ -10,10 +10,12 @@
 - `fig-report` 미지원·근사 항목이 있으면 가져오기 보고서 창(`.report-modal`)이 뜨고 JSON으로 받을 수 있다.
 - `fig-autosave` 가져온 문서가 자동 저장본이 된다.
 - `fig-reimport` 지금 문서에 있는 프레임(같은 Figma node-id)을 다시 가져오면 문서를 바로 덮지 않고 **디자인 수정본 비교** 창(`.diff-modal`)이 뜬다. `변경 N건 · 바뀜 · 추가 · 삭제`와 요소별 바뀐 속성(위치·크기·스타일·글자)이 나오고, 바뀐 요소는 캔버스에서 선택된다. **반영**은 undo 한 번으로 되돌아가고 퍼블리셔가 고른 웹 역할·잠금을 남긴다. **건너뛰기**는 문서를 그대로 둔다.
+- `fig-link` 위쪽 **Figma 링크**에 Figma 파일 링크와 개인 토큰을 넣으면 `.fig` 없이 Figma REST API로 프레임을 가져온다. 링크에 node-id가 없으면 페이지 맨 위 프레임 목록이 나온다. 가져온 뒤의 흐름(보고서, 수정본 비교, 자동 저장)은 `.fig`와 같다.
 - `fig-delta-zip` zip을 받으면 `export-manifest.json`(파일 지문, 그림 파일, 노드 id → 파일·클래스)이 들어가고 브라우저에 기준으로 남는다. 다음에 코드 창을 열면 **변경분 zip (N개 파일)**이 바뀐 파일과 새 그림, 대응표만 담는다.
 
 ## How to get to it (user POV)
 
+- 링크로: 위쪽 **Figma 링크** → 링크·개인 토큰 → **불러오기**(프레임 고르기) 또는 **가져오기**.
 - 위쪽 **열기** → 파일 선택 창에서 `.fig` → `Figma 프레임 가져오기` 창 → 프레임 고르기 또는 링크·node-id 입력 → **가져오기**.
 
 ## Driving it with run.mjs
@@ -31,6 +33,13 @@ Preconditions:
 - **증거.** 스크린샷, `summary.json`.
 
 ## Gotchas
+
+- **Figma 링크(`fig-link`)는 실제 토큰이 있어야 실제 파일로 확인할 수 있다.** 에이전트는 토큰을 입력하지 않는다. 사람이 브라우저 창의 `개인 토큰` 칸에 직접 넣는다. 자동 확인은 `api.figma.com` 요청을 playwright `context.route`로 가로채 가짜 응답을 준다(PR-8 lane 스크립트). 이때 가짜 토큰은 브라우저 밖으로 나가지 않는다.
+- 링크 창 선택자: 위쪽 `getByRole('button', { name: 'Figma 링크', exact: true })`, 창 `section[aria-label="Figma 링크로 가져오기"]`, 입력 `getByLabel('Figma 링크')`·`getByLabel('개인 토큰')`, `getByLabel('이 브라우저에 기억')`, 버튼 `불러오기`(node-id 없을 때)·`가져오기`, 오류 `getByRole('alert')`.
+- 요청 순서: `GET /v1/files/<키>/nodes?ids=<id>&geometry=paths` → 인스턴스가 쓰는 컴포넌트 세트를 같은 꼴로(3단계까지) → `GET /v1/files/<키>/images` → 그림 주소(서명된 저장소 주소, 토큰 없이). node-id가 없으면 먼저 `GET /v1/files/<키>?depth=2`.
+- 토큰은 sessionStorage `canvas-studio-figma-token`(기억을 고르면 localStorage에도)에 있고, 마지막 링크는 localStorage `canvas-studio-figma-link`에 있다. 자동 저장본·주소·보고서에는 토큰이 없다.
+- REST로 가져온 노드 id는 `.fig`와 같다(인스턴스 안 노드는 `인스턴스/컴포넌트 안 id`). 그래서 같은 디자인을 `.fig`로 가져온 문서에 링크로 다시 가져오면 수정본 비교가 뜬다.
+- REST에 없는 것: 글리프 윤곽(PC에 없는 글꼴은 대체 글꼴로 그림), 컴포넌트 속성 정의, Figma 변수(Enterprise 전용 API). 다른 파일(라이브러리)의 컴포넌트는 메인을 받지 못해 인스턴스는 펼친 그대로 보이고 메인 연결이 없다. 그림 저장소가 브라우저 내려받기를 막으면 그 그림은 `이미지 없음`으로 보고된다.
 
 - `.fig` 수정본을 손으로 만들 수 없으니 수정본 흐름은 거꾸로 시험한다. 가져온 문서를 **JSON 저장**으로 받아 글자·색을 고치거나 요소를 더해 **열기**로 열고, 원본 `.fig`를 다시 가져오면 원본이 그 문서의 수정본이 된다(비교 계산은 방향과 상관없이 같다). PR-6의 lane 스크립트가 이렇게 한다.
 - 변경분 zip의 기준 대응표는 `localStorage`의 `canvas-studio-manifest:<문서 이름>:<루트 id>`다. 문서 이름을 바꾸면 기준이 없어 변경분 버튼이 나오지 않는다.

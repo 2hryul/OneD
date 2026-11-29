@@ -33,6 +33,7 @@ import { figmaNodeId, importFigFile, importFigNode, listFigFrames, listFigTopNod
 import type { FigDocument } from 'openfig-core';
 import { base64ToBytes, bytesToBase64, contentId, getAssets, putAssets, readImageSize, referencedAssets, sniffImageMime, type AssetRecord } from './assets';
 import { ImportReportModal } from './report';
+import { FigmaLinkModal } from './figmaLinkPanel';
 import { AssetsPanel } from './assetsPanel';
 import { ComponentSection, TokenSection, type PropActions } from './componentPanels';
 import { addComponentProp, propOwner, removeComponentProp, setInstanceProp, updateComponentProp } from './componentProps';
@@ -190,6 +191,7 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
   const [codeOpen, setCodeOpen] = useState(false);
   const [codeTab, setCodeTab] = useState<'tsx' | 'css'>('tsx');
   const [pendingFig, setPendingFig] = useState<File | null>(null);
+  const [linkOpen, setLinkOpen] = useState(false);
   // 열어 둔 .fig의 해석 결과와 프레임 목록. 목록을 만들 때 한 번 해석한 것을 가져오기에 다시 쓴다(큰 파일은 해석이 오래 걸린다).
   const [figFrames, setFigFrames] = useState<FigFrameEntry[]>([]);
   // 맨 위에 프레임이 없어 figFrames에 프레임 대신 맨 위 도형 후보를 담았는지.
@@ -1162,25 +1164,38 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
     setImporting(true);
     try {
       const imported = figDocRef.current ? importFigNode(figDocRef.current, id) : importFigFile(new Uint8Array(await pendingFig.arrayBuffer()), id);
-      const first = imported.document.pages[0]!;
-      // 지금 문서에 같은 프레임이 있으면 수정본이다. 바로 덮지 않고 비교 창에서 바뀐 요소를 보여 주고 반영할지 고르게 한다.
-      const current = pageWith(docRef.current, id);
-      const diff = current ? diffImport(current, first, id) : null;
-      if (current && diff) {
-        setPendingDiff({ diff, imported, id });
-        const existing = [...diff.changed, ...diff.removed].map((change) => change.id).filter((nodeId) => current.objects[nodeId]);
-        setPageId(current.id);
-        if (existing.length) setSelectedIds(existing);
-        closeFigImport();
-        return;
-      }
-      await storeAssets(imported.assets);
-      setImportReport(imported.report);
-      edit((current) => replaceDocument(current, imported.document)); setPageId(first.id); setSelectedIds([id]); fitCanvas(first);
-      setNotice(`${imported.report.imported}개 요소 · 인스턴스 ${imported.report.expandedInstances}개 · override ${imported.report.appliedOverrides}개 적용/${imported.report.unappliedOverrides}개 미적용 · 도형 ${imported.report.approximatedShapes}개 근사`);
+      await finishImport(imported, id);
       closeFigImport();
     } catch (error) { setNotice(`가져오기 실패: ${message(error)}`); }
     finally { setImporting(false); }
+  };
+
+  /**
+   * 가져온 프레임을 문서에 넣는다(.fig와 Figma 링크가 함께 쓴다).
+   * 지금 문서에 같은 프레임이 있으면 수정본이다. 바로 덮지 않고 비교 창에서 바뀐 요소를 보여 주고 반영할지 고르게 한다.
+   */
+  const finishImport = async (imported: FigImportResult, id: string): Promise<void> => {
+    const first = imported.document.pages[0]!;
+    const current = pageWith(docRef.current, id);
+    const diff = current ? diffImport(current, first, id) : null;
+    if (current && diff) {
+      setPendingDiff({ diff, imported, id });
+      const existing = [...diff.changed, ...diff.removed].map((change) => change.id).filter((nodeId) => current.objects[nodeId]);
+      setPageId(current.id);
+      if (existing.length) setSelectedIds(existing);
+      return;
+    }
+    await storeAssets(imported.assets);
+    setImportReport(imported.report);
+    edit((current) => replaceDocument(current, imported.document)); setPageId(first.id); setSelectedIds([id]); fitCanvas(first);
+    setNotice(`${imported.report.imported}개 요소 · 인스턴스 ${imported.report.expandedInstances}개 · override ${imported.report.appliedOverrides}개 적용/${imported.report.unappliedOverrides}개 미적용 · 도형 ${imported.report.approximatedShapes}개 근사`);
+  };
+
+  /** Figma 링크로 받은 프레임을 가져온다. 공유 파일 위에서는 .fig 열기처럼 공유 파일을 닫고 로컬 문서로 연다. */
+  const importFromLink = async (fig: FigDocument, rootId: string): Promise<void> => {
+    if (collab.file) { collab.disconnect(); setNotice('공유 파일을 닫고 로컬 문서로 엽니다.'); }
+    await finishImport(importFigNode(fig, rootId), rootId);
+    setLinkOpen(false);
   };
 
   const shapeCount = useMemo(() => walkPage(page).length, [page]);
@@ -1216,6 +1231,7 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
           <PresenceBar collab={collab} onOpen={() => setShareOpen(true)} />
           <button onClick={() => setPluginsOpen(true)}>플러그인</button>
           <button onClick={() => fileRef.current?.click()}>열기</button>
+          <button onClick={() => setLinkOpen(true)}>Figma 링크</button>
           <button onClick={() => { void saveJson(); }}>JSON 저장</button>
           <button title="보기 모드 (Ctrl+Alt+Enter)" onClick={present}>▶ 보기</button>
           <button className="primary" disabled={!selected} onClick={() => setCodeOpen(true)}>React 코드</button>
@@ -1305,6 +1321,7 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
 
       <footer className="statusbar"><span>{notice}{recovery ? <button className="recovery-link" onClick={() => download('canvas-studio-recovery.json', recovery, 'application/json')}>복구본 다운로드</button> : null}</span><button className="renderer-toggle" title="렌더러 바꾸기: 자동(보이는 도형 3,000개 초과 시 Canvas) → DOM → Canvas" onClick={cycleRenderer}>{useCanvas ? 'Canvas' : 'DOM'}{rendererPref === 'auto' ? ' (자동)' : ''}</button> <span>{shapeCount} layers · {selected ? selected.name : liveSelection.length > 1 ? `${liveSelection.length}개 선택` : '선택 없음'}</span></footer>
 
+      {linkOpen ? <FigmaLinkModal onImport={importFromLink} onClose={() => setLinkOpen(false)} /> : null}
       {pendingFig ? <div className="modal-backdrop"><section className="import-modal"><header><strong>Figma 프레임 가져오기</strong><button aria-label="닫기" onClick={closeFigImport}>×</button></header><p>{pendingFig.name}</p>{figListIsNodes ? <p className="import-notice" role="status">이 파일의 페이지 맨 위에는 프레임이 없습니다. {figFrames.length ? '아래 목록에서 맨 위 도형을 고르거나 ' : ''}가져올 노드의 Figma 링크나 node-id(예: 1:2)를 입력하세요.</p> : null}{figFrames.length ? <label className="field full"><span>{figListIsNodes ? `페이지 맨 위 도형 (${figFrames.length}개)` : `파일 안의 프레임 (${figFrames.length}개)`}</span><select value={figFrames.some((frame) => frame.id === figmaNodeId(figInput)) ? figmaNodeId(figInput)! : ''} onChange={(event) => setFigInput(event.target.value)}><option value="">{figListIsNodes ? '도형 고르기' : '프레임 고르기'}</option>{[...new Set(figFrames.map((frame) => frame.page))].map((pageName) => <optgroup key={pageName} label={pageName}>{figFrames.filter((frame) => frame.page === pageName).map((frame) => <option key={frame.id} value={frame.id}>{frame.name} · {figListIsNodes ? `${frame.type} · ` : ''}{frame.width}×{frame.height}{figListIsNodes ? ` · ${frame.id}` : ''}</option>)}</optgroup>)}</select></label> : null}<label className="field full"><span>또는 Figma 링크·node-id</span><input autoFocus placeholder="https://www.figma.com/design/...?node-id=779-23219" value={figInput} onChange={(event) => setFigInput(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void importPendingFig(); }} /></label><small>현재 프레임의 노드와 참조 컴포넌트를 로컬에서 읽습니다. 이미지·그라디언트·일부 벡터와 override의 표현은 아직 근사치입니다.</small><footer><button onClick={closeFigImport}>취소</button><button className="primary" disabled={importing} onClick={() => void importPendingFig()}>{importing ? '가져오는 중…' : '가져오기'}</button></footer></section></div> : null}
       {pendingDiff ? <DiffDialog entry={pendingDiff} onSelect={(id) => { if (page.objects[id]) setSelectedIds([id]); }} onApply={() => void applyImport(pendingDiff)} onSkip={() => { setPendingDiff(null); setNotice('수정본을 반영하지 않았습니다. 문서는 그대로입니다.'); }} /> : null}
 
