@@ -157,8 +157,9 @@ describe('React export', () => {
   it('exposes text as props and uses relative coordinates', () => {
     const result = exportTsx(sampleDocument(), PAGE, 'frame-1');
     expect(result.code).toContain('export function LandingPage');
-    expect(result.code).toContain('heading0?: string');
-    expect(result.code).toContain('heading0 ??');
+    // 번호는 이름이 겹칠 때만 붙는다.
+    expect(result.code).toContain('heading?: string');
+    expect(result.code).toContain('heading ??');
     expect(result.code).toContain("import './LandingPage.css';");
     expect(result.css).toMatch(/\.landing-page__hero-panel \{[^}]*left: 44px;/);
     expect(() => transformSync(result.code, { loader: 'tsx', jsx: 'automatic' })).not.toThrow();

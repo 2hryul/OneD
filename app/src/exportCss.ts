@@ -1,4 +1,5 @@
 import type { DesignDocument, DesignNode } from './model';
+import { fontsCss } from './webFonts';
 
 /** React 스타일 객체와 같은 모양. 숫자는 px로 쓴다(단위 없는 속성 제외). */
 export type Style = Record<string, string | number>;
@@ -110,13 +111,6 @@ export function declarations(style: Style): string[] {
   return Object.entries(style).map(([key, value]) => declaration(key, value));
 }
 
-/** 쓰인 글꼴 안내 주석. 웹 글꼴은 프로젝트가 따로 불러와야 디자인과 같은 글자 폭이 나온다. */
-function fontNote(vars: TokenVars): string[] {
-  if (vars.families.size === 0) return [];
-  const list = [...vars.families].map(([family, weights]) => `${family} ${[...weights].sort((a, b) => a - b).join('·')}`).join(', ');
-  return [`/* 글꼴: ${list}. 이 글꼴(@font-face 또는 웹 글꼴 서비스)을 프로젝트에서 불러와야 디자인과 같게 보입니다. */`];
-}
-
 /**
  * CSS 파일 내용. 글꼴 안내와 토큰 변수(:root)를 맨 앞에 두고, 규칙은 받은 순서대로 쓴다(뒤 규칙이 같은 우선순위에서 이긴다).
  * 선언이 똑같은 규칙은 처음 나온 자리에서 선택자 목록으로 합친다. 합치는 규칙은 한 요소에 하나뿐이라 자리를 옮겨도 결과가 같다.
@@ -136,14 +130,16 @@ export function cssText(rules: readonly CssRule[], vars: TokenVars, options: { t
     blocks.push(block);
     if (!rule.keepOrder) shared.set(body, block);
   }
-  const root = withTokens ? tokenCss(vars) : [];
+  // 한 파일로 낼 때는 글꼴 불러오기(@import는 파일 맨 앞이어야 한다)와 토큰을 앞에 둔다. 나눠 낼 때는 fonts.css와 tokens.css가 따로 있다.
+  const fonts = withTokens ? fontsCss(vars.families).trimEnd() : '';
+  const root = withTokens ? [...(fonts ? [fonts] : []), ...tokenCss(vars)] : [];
   const queries = [...media].map(([query, list]) => `@media ${query} {\n${list.join('\n\n')}\n}`);
   return `${[...root, ...blocks.map((block) => `${block.selectors.join(',\n')} {\n${block.body}\n}`), ...queries].join('\n\n')}\n`;
 }
 
-/** 글꼴 안내와 토큰 변수(:root) 블록. 파일을 나눠 낼 때는 tokens.css 하나에만 들어간다. */
+/** 토큰 변수(:root) 블록. 파일을 나눠 낼 때는 tokens.css 하나에만 들어간다. 글꼴 불러오기는 fonts.css(fontsCss)에 있다. */
 export function tokenCss(vars: TokenVars): string[] {
-  return [...fontNote(vars), ...(vars.declarations.length ? [`:root {\n${vars.declarations.join('\n')}\n}`] : [])];
+  return vars.declarations.length ? [`:root {\n${vars.declarations.join('\n')}\n}`] : [];
 }
 
 /** px 값을 rem(16px 기준)으로 바꾼 CSS. 검사 창의 단위 전환에 쓴다. */
