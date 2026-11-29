@@ -88,18 +88,22 @@ export interface RestNodesResponse { name?: string; nodes: Record<string, RestNo
 
 /** 파일의 페이지 맨 위 프레임 목록. 링크에 node-id가 없을 때 고르게 한다. */
 export async function listFigmaFrames(link: FigmaLink, token: string, fetcher: Fetch = fetch): Promise<{ name: string; frames: FigFrameEntry[] }> {
-  const file = await getJson<{ name: string; document: RestNode }>(fetcher, `/files/${encodeURIComponent(link.fileKey)}?depth=2`, token);
+  // 섹션 안 프레임까지 보려면 페이지 아래 두 단계가 필요하다(.fig 목록과 같게 섹션 대신 그 안의 프레임을 보여 준다).
+  const file = await getJson<{ name: string; document: RestNode }>(fetcher, `/files/${encodeURIComponent(link.fileKey)}?depth=3`, token);
   const frames: FigFrameEntry[] = [];
+  const add = (node: RestNode, page: string): void => {
+    const box = node.absoluteBoundingBox;
+    if (box && FRAME_LIKE.has(node.type)) frames.push({ id: node.id, name: node.name || node.id, page, width: Math.round(box.width), height: Math.round(box.height), type: node.type });
+  };
   for (const page of file.document.children ?? []) {
     for (const top of page.children ?? []) {
-      const box = top.absoluteBoundingBox;
-      if (!box || !FRAME_LIKE.has(top.type)) continue;
-      frames.push({ id: top.id, name: top.name || top.id, page: page.name, width: Math.round(box.width), height: Math.round(box.height), type: top.type });
+      if (top.type === 'SECTION') (top.children ?? []).forEach((child) => add(child, page.name));
+      else add(top, page.name);
     }
   }
   return { name: file.name, frames };
 }
-const FRAME_LIKE = new Set(['FRAME', 'COMPONENT', 'COMPONENT_SET', 'INSTANCE', 'GROUP', 'SECTION']);
+const FRAME_LIKE = new Set(['FRAME', 'COMPONENT', 'COMPONENT_SET', 'INSTANCE', 'GROUP']);
 
 export interface FetchProgress { (message: string): void }
 
@@ -206,23 +210,23 @@ const EFFECT_TYPE: Record<string, string> = { LAYER_BLUR: 'FOREGROUND_BLUR' };
 const WEIGHT_NAME: Record<number, string> = { 100: 'Thin', 200: 'ExtraLight', 300: 'Light', 400: 'Regular', 500: 'Medium', 600: 'SemiBold', 700: 'Bold', 800: 'ExtraBold', 900: 'Black' };
 const FILTER_KEYS: Record<string, string> = { exposure: 'exposure', contrast: 'contrast', saturation: 'vibrance', temperature: 'temperature', tint: 'tint', highlights: 'highlights', shadows: 'shadows' };
 
-interface AdaptContext { nodes: FigNode[]; styles: Map<string, FigNode>; styleMeta: Record<string, RestStyleMeta> }
+interface AdaptContext { nodes: FigNode[]; adapted: Set<string>; styles: Map<string, FigNode>; styleMeta: Record<string, RestStyleMeta> }
 
 /**
  * REST 응답들을 kiwi 모양 문서로 바꾼다. 같은 노드가 여러 응답에 있으면 처음 것만 쓴다.
  * 위치는 노드마다 페이지 기준 행렬을 구한 뒤 kiwi 부모 기준으로 바꿔 담는다.
  */
 export function restToFig(responses: readonly RestNodesResponse[], images: Map<string, Uint8Array> = new Map()): FigDocument {
-  const context: AdaptContext = { nodes: [], styles: new Map(), styleMeta: {} };
-  const seen = new Set<string>();
-  for (const response of responses) {
-    for (const entry of Object.values(response.nodes)) {
-      if (!entry || seen.has(entry.document.id)) continue;
-      Object.assign(context.styleMeta, entry.styles ?? {});
-      for (const node of walkRest(entry.document)) seen.add(node.id);
-      const world = toMatrix(entry.document.relativeTransform) ?? boxMatrix(entry.document);
-      adapt(context, entry.document, null, world, world, null);
-    }
+  const context: AdaptContext = { nodes: [], adapted: new Set(), styles: new Map(), styleMeta: {} };
+  const entries = responses.flatMap((response) => Object.values(response.nodes).filter((entry): entry is RestNodeEntry => Boolean(entry)));
+  // 나중에 받은 컴포넌트 세트가 앞서 받은 노드(예: 링크한 variant)를 품고 있으면, 그 노드는 세트 안에서 한 번만 바꾼다.
+  // 그래야 같은 노드가 두 번 들어가지 않고, variant가 세트에 속한다는 관계도 남는다.
+  const nested = new Set(entries.flatMap((entry) => [...walkRest(entry.document)].slice(1).map((node) => node.id)));
+  for (const entry of entries) {
+    if (nested.has(entry.document.id) || context.adapted.has(entry.document.id)) continue;
+    Object.assign(context.styleMeta, entry.styles ?? {});
+    const { world, parentWorld } = rootWorld(entry.document);
+    adapt(context, entry.document, null, world, parentWorld, null);
   }
   const nodes = [...context.nodes, ...context.styles.values()];
   const nodeMap = new Map(context.nodes.map((node) => [`${node.guid.sessionID}:${node.guid.localID}`, node]));
@@ -241,10 +245,27 @@ function boxMatrix(node: RestNode): Matrix {
 }
 
 /**
+ * 받은 트리 맨 위 노드의 페이지 기준 행렬과 그 부모의 행렬. relativeTransform은 부모 기준이라 섹션이나 프레임 안의 노드면
+ * 페이지 기준인 absoluteBoundingBox와 어긋난다. 상자 중심이 absoluteBoundingBox 중심에 오도록 옮겨 페이지 기준으로 맞춘다.
+ * 부모 행렬은 맨 위 노드가 그룹일 때 자식 좌표의 두 해석을 견주는 데 쓴다.
+ */
+function rootWorld(node: RestNode): { world: Matrix; parentWorld: Matrix } {
+  const relative = toMatrix(node.relativeTransform);
+  const box = node.absoluteBoundingBox;
+  if (!relative) return { world: boxMatrix(node), parentWorld: [1, 0, 0, 1, 0, 0] };
+  if (!box) return { world: relative, parentWorld: [1, 0, 0, 1, 0, 0] };
+  const center = applyPoint(relative, { x: (node.size?.x ?? box.width) / 2, y: (node.size?.y ?? box.height) / 2 });
+  const world: Matrix = [relative[0], relative[1], relative[2], relative[3], relative[4] + box.x + box.width / 2 - center.x, relative[5] + box.y + box.height / 2 - center.y];
+  return { world, parentWorld: multiply(world, invert(relative)) };
+}
+
+/**
  * 노드 하나를 바꾸고 자식으로 내려간다. world는 이 노드의 페이지 기준 행렬, parentWorld는 kiwi 부모의 행렬이다.
  * coordWorld는 자식의 relativeTransform이 기준으로 삼을 수 있는 가장 가까운 비그룹 조상의 행렬이다.
  */
 function adapt(context: AdaptContext, node: RestNode, parent: { rest: RestNode; kiwi: FigNode; index: number } | null, world: Matrix, coordWorld: Matrix, parentWorld: Matrix | null): void {
+  if (context.adapted.has(node.id)) return;
+  context.adapted.add(node.id);
   const width = node.size?.x ?? node.absoluteBoundingBox?.width ?? 0;
   const height = node.size?.y ?? node.absoluteBoundingBox?.height ?? 0;
   const local = parentWorld ? multiply(invert(parentWorld), world) : world;

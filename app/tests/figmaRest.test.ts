@@ -91,6 +91,40 @@ describe('Figma REST to document', () => {
     }
   });
 
+  it('places group children right when the linked frame sits inside a section or is itself a group', () => {
+    // 섹션이 페이지의 (5000, 200)에 있고 프레임은 섹션 안 (0, 0)에 있다. relativeTransform은 부모(섹션) 기준이다.
+    for (const groupRelative of [false, true]) {
+      const inSection = screen(groupRelative);
+      const offset = (node: RestNode): void => { if (node.absoluteBoundingBox) node.absoluteBoundingBox = { ...node.absoluteBoundingBox, x: node.absoluteBoundingBox.x + 4900, y: node.absoluteBoundingBox.y + 150 }; node.children?.forEach(offset); };
+      offset(inSection.nodes['1:2']!.document);
+      const doc = objectsOf(importFigNode(restToFig([inSection]), '1:2', { fontAvailable: () => true }).document);
+      expect(doc['1:2/1:4/1:5']).toMatchObject({ x: 16, y: 68 });
+      expect(doc['1:2/1:4/1:6']).toMatchObject({ x: 56, y: 88 });
+    }
+    // 링크한 노드가 그룹이면 자식도 그 그룹 기준 자리에 온다.
+    for (const groupRelative of [false, true]) {
+      const group = screen(groupRelative).nodes['1:2']!.document.children![1]!;
+      const doc = objectsOf(importFigNode(restToFig([{ nodes: { '1:4': { document: group } } }]), '1:4', { fontAvailable: () => true }).document);
+      expect(doc['1:4']).toMatchObject({ x: 0, y: 0 });
+      expect(doc['1:4/1:5']).toMatchObject({ x: 0, y: 0 });
+      expect(doc['1:4/1:6']).toMatchObject({ x: 40, y: 20 });
+    }
+  });
+
+  it('adapts each node once when a fetched variant set contains the linked variant', () => {
+    // Hover variant(2:3)를 링크했는데 그 안에 같은 세트의 Default variant(2:1) 인스턴스가 있다. 세트를 받으면 2:3이 다시 들어온다.
+    const set = buttonSet();
+    const hover = set.nodes['2:0']!.document.children![1]!;
+    hover.children!.push({ id: '2:9', name: 'Inner', type: 'INSTANCE', componentId: '2:1', size: { x: 120, y: 40 }, relativeTransform: at(0, 0), absoluteBoundingBox: { x: 1140, y: 0, width: 120, height: 40 },
+      children: [{ id: 'I2:9;2:2', name: 'Label', type: 'TEXT', size: { x: 80, y: 20 }, relativeTransform: at(20, 10), absoluteBoundingBox: { x: 1160, y: 10, width: 80, height: 20 }, characters: 'Inner', style: { fontSize: 14 } }] });
+    const linked: RestNodesResponse = { nodes: { '2:3': { document: structuredClone(hover), components: { '2:1': { componentSetId: '2:0' } } } } };
+    const fig = restToFig([linked, set]);
+    const ids = fig.nodes.map((node) => `${node.guid.sessionID}:${node.guid.localID}`);
+    expect(ids.length).toBe(new Set(ids).size);
+    const imported = importFigNode(fig, '2:3', { fontAvailable: () => true });
+    expect(objectsOf(imported.document)['2:3']!.children).toEqual(['2:3/2:4', '2:3/2:9']);
+  });
+
   it('converts text styles and bold ranges', () => {
     expect(objects['1:2/1:3']).toMatchObject({ type: 'text', text: 'Hi Bold', fontFamily: 'Inter', fontSize: 24, fontWeight: 400, lineHeight: 32, letterSpacing: 0.5, spans: [{ start: 3, end: 7, fontWeight: 700 }] });
   });
@@ -173,12 +207,19 @@ describe('Figma REST requests', () => {
     const file = { name: 'Shop', document: { id: '0:0', name: 'Document', type: 'DOCUMENT', children: [
       { id: '0:1', name: 'Screens', type: 'CANVAS', children: [
         { id: '1:2', name: 'Home', type: 'FRAME', absoluteBoundingBox: { x: 0, y: 0, width: 1440, height: 900 } },
-        { id: '1:9', name: 'Note', type: 'TEXT', absoluteBoundingBox: { x: 0, y: 0, width: 10, height: 10 } }
+        { id: '1:9', name: 'Note', type: 'TEXT', absoluteBoundingBox: { x: 0, y: 0, width: 10, height: 10 } },
+        // 섹션 자체 대신 그 안의 프레임을 보여 준다(.fig 목록과 같다).
+        { id: '9:1', name: 'Flow', type: 'SECTION', absoluteBoundingBox: { x: 0, y: 0, width: 3000, height: 1000 }, children: [
+          { id: '9:2', name: 'Checkout', type: 'FRAME', absoluteBoundingBox: { x: 0, y: 0, width: 390, height: 844 } }
+        ] }
       ] }
     ] } };
-    const { calls, fetcher } = fakeFetch([['?depth=2', file]]);
-    expect(await listFigmaFrames({ fileKey: 'AbC123', nodeId: null }, 't', fetcher)).toEqual({ name: 'Shop', frames: [{ id: '1:2', name: 'Home', page: 'Screens', width: 1440, height: 900, type: 'FRAME' }] });
-    expect(calls[0]!.url).toBe('https://api.figma.com/v1/files/AbC123?depth=2');
+    const { calls, fetcher } = fakeFetch([['?depth=3', file]]);
+    expect(await listFigmaFrames({ fileKey: 'AbC123', nodeId: null }, 't', fetcher)).toEqual({ name: 'Shop', frames: [
+      { id: '1:2', name: 'Home', page: 'Screens', width: 1440, height: 900, type: 'FRAME' },
+      { id: '9:2', name: 'Checkout', page: 'Screens', width: 390, height: 844, type: 'FRAME' }
+    ] });
+    expect(calls[0]!.url).toBe('https://api.figma.com/v1/files/AbC123?depth=3');
   });
 });
 
