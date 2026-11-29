@@ -369,12 +369,13 @@ describe('production-ready structure', () => {
 
   it('splits components into their own files with CSS imported after the components they use', () => {
     const { files } = exportTsx(cardScreen(), PAGE, 'screen');
-    expect(files.map((file) => file.path).sort()).toEqual(['Screen.css', 'Screen.tsx', 'components/Card.css', 'components/Card.tsx', 'components/index.ts']);
+    expect(files.map((file) => file.path).sort()).toEqual(['Screen.css', 'Screen.tsx', 'components/Card.css', 'components/Card.tsx', 'components/index.ts', 'export-manifest.json']);
     const screen = files.find((file) => file.path === 'Screen.tsx')!.data;
     expect(screen.indexOf("import { Card } from './components/Card';")).toBeLessThan(screen.indexOf("import './Screen.css';"));
     expect(screen).not.toContain('export function Card');
     expect(files.find((file) => file.path === 'components/Card.tsx')!.data).toContain("import './Card.css';");
-    expect(files.find((file) => file.path === 'components/index.ts')!.data).toBe("export * from './Card';\n");
+    // 생성 파일은 머리말로 직접 고치지 말라고 알린다.
+    expect(files.find((file) => file.path === 'components/index.ts')!.data).toBe("// Canvas Studio가 만든 파일입니다. 다시 내보내면 덮어쓰므로 직접 고치지 말고, 쓰는 쪽에서 className·props로 확장하세요.\nexport * from './Card';\n");
     for (const file of files.filter((item) => item.path.endsWith('.tsx'))) compiles(file.data);
   });
 

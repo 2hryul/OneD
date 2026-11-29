@@ -27,8 +27,9 @@ import { Rulers } from './rulers';
 import { measureBetween } from './measure';
 import type { PluginHost, PluginInfo } from './pluginApi';
 import { LayersPanel, PagesPanel, PropertiesPanel, type DropPosition } from './panels';
-import { exportTsx } from './export';
-import { figmaNodeId, importFigFile, importFigNode, listFigFrames, listFigTopNodes, readFigFile, type FigFrameEntry, type ImportReport } from './figmaImport';
+import { exportTsx, MANIFEST_PATH, type ExportManifest } from './export';
+import { deltaExport, diffImport, keepLocalValues, pageWith, type ChangeKind, type ImportDiff } from './importDiff';
+import { figmaNodeId, importFigFile, importFigNode, listFigFrames, listFigTopNodes, readFigFile, type FigFrameEntry, type FigImportResult, type ImportReport } from './figmaImport';
 import type { FigDocument } from 'openfig-core';
 import { base64ToBytes, bytesToBase64, contentId, getAssets, putAssets, readImageSize, referencedAssets, sniffImageMime, type AssetRecord } from './assets';
 import { ImportReportModal } from './report';
@@ -208,6 +209,8 @@ export function App(): JSX.Element {
   const [assetUrls, setAssetUrls] = useState<Record<string, string>>({});
   const requestedAssets = useRef(new Set<string>());
   const [importReport, setImportReport] = useState<ImportReport | null>(null);
+  /** 이미 있는 프레임을 다시 가져왔을 때의 비교 결과. 반영하기 전까지 문서는 그대로다. */
+  const [pendingDiff, setPendingDiff] = useState<{ diff: ImportDiff; imported: FigImportResult; id: string } | null>(null);
   const [leftTab, setLeftTab] = useState<'layers' | 'assets' | 'comments'>('layers');
   const [shareOpen, setShareOpen] = useState(false);
   const [pluginsOpen, setPluginsOpen] = useState(false);
@@ -232,9 +235,16 @@ export function App(): JSX.Element {
     const mime = codeAssets.get(assetId)?.mime;
     return mime && IMAGE_EXT[mime] ? `${assetId}.${IMAGE_EXT[mime]}` : assetId;
   }, [codeAssets]);
+  /** 이 문서·루트로 마지막에 받은 zip의 대응표. 변경분 zip의 비교 기준이다(브라우저에 남긴다). */
+  const manifestKey = (rootId: string): string => `canvas-studio-manifest:${docRef.current.name}:${rootId}`;
+  const readManifest = (rootId: string): ExportManifest | null => {
+    try { const raw = localStorage.getItem(manifestKey(rootId)); return raw ? JSON.parse(raw) as ExportManifest : null; } catch { return null; }
+  };
   const hasCodeAsset = useCallback((assetId: string) => !missingCodeAssets.has(assetId), [missingCodeAssets]);
   const exported = codeOpen && selected ? exportTsx(doc, page.id, selected.id, { assetFile, hasAsset: hasCodeAsset }) : null;
   // 있는 그림과 없는 그림을 합친 목록은 hasAsset과 관계없이 같아서, 읽은 결과로 다시 내보내도 다시 읽지 않는다.
+  const codeManifest = exported && selected ? readManifest(selected.id) : null;
+  const codeDelta = codeManifest && exported ? deltaExport(codeManifest, exported.files, MANIFEST_PATH) : null;
   const exportedAssets = exported ? [...exported.assets, ...exported.missingAssets].sort().join(',') : '';
 
   // 코드 창이 열리면 코드가 쓰는 그림의 형식(MIME)을 읽어 둔다. import 경로에 확장자를 붙이고 zip에 같은 이름으로 넣기 위해서다.
@@ -255,17 +265,23 @@ export function App(): JSX.Element {
   }, [exportedAssets]);
 
   /** 프로젝트에 넣을 형태로 나눈 파일(화면, components/, tokens.css)과 그림을 zip 하나로. 저장소에 없는 그림은 빈 자리로 내고 알린다. */
-  const downloadCodeZip = (): void => {
+  const downloadCodeZip = (delta = false): void => {
     if (!exported || !selected) return;
     // zip에 넣는 그림만 import하도록 지금 읽어 둔 그림 기준으로 다시 낸다(그림을 다 읽기 전에 눌러도 빌드되는 코드가 된다).
     const ready = exportTsx(doc, page.id, selected.id, { assetFile, hasAsset: (assetId) => codeAssets.has(assetId) });
-    const files: ZipEntry[] = ready.files.map((file) => ({ path: file.path, data: file.data }));
+    // 변경분 zip은 이전에 받은 대응표와 견주어 바뀐 파일과 새 그림, 대응표만 담는다.
+    const previous = delta ? readManifest(selected.id) : null;
+    const picked = previous ? deltaExport(previous, ready.files, MANIFEST_PATH) : null;
+    const files: ZipEntry[] = (picked ? picked.files : ready.files).map((file) => ({ path: file.path, data: file.data }));
     const missing = ready.missingAssets;
     // 그림은 코드가 import하는 이름(레이어 이름-해시 앞 6자.확장자)으로 넣는다.
-    for (const id of ready.assets) { const record = codeAssets.get(id); if (record) files.push({ path: `assets/${ready.assetFiles[id] ?? assetFile(id)}`, data: record.bytes }); }
+    const assetIds = picked ? ready.assets.filter((id) => picked.assets.includes(`assets/${ready.assetFiles[id]}`)) : ready.assets;
+    for (const id of assetIds) { const record = codeAssets.get(id); if (record) files.push({ path: `assets/${ready.assetFiles[id] ?? assetFile(id)}`, data: record.bytes }); }
     try {
-      downloadBlob(`${exported.name}.zip`, new Blob([createZip(files)], { type: 'application/zip' }));
-      setNotice(missing.length ? `zip을 받았습니다(파일 ${files.length}개). 그림 ${missing.length}개는 저장소에 없어 빈 자리로 냈습니다.` : `zip을 받았습니다(파일 ${files.length}개).`);
+      downloadBlob(`${exported.name}${picked ? '-changes' : ''}.zip`, new Blob([createZip(files)], { type: 'application/zip' }));
+      try { localStorage.setItem(manifestKey(selected.id), ready.files.find((file) => file.path === MANIFEST_PATH)?.data ?? ''); } catch { /* 다음 변경분 비교만 못 한다 */ }
+      const removed = picked?.removed.length ? ` 이제 쓰지 않는 파일 ${picked.removed.length}개(${picked.removed.join(', ')})는 프로젝트에서 지우세요.` : '';
+      setNotice(`${picked ? '변경분 ' : ''}zip을 받았습니다(파일 ${files.length}개).${removed}${missing.length ? ` 그림 ${missing.length}개는 저장소에 없어 빈 자리로 냈습니다.` : ''}`);
     } catch (error) {
       setNotice(error instanceof Error ? error.message : '[downloadCodeZip] zip 만들기 실패');
     }
@@ -1123,6 +1139,18 @@ export function App(): JSX.Element {
   /** 가져오기 창을 닫고 열어 둔 .fig 해석 결과를 버린다(메모리에 큰 파일을 붙잡지 않게). */
   const closeFigImport = (): void => { setPendingFig(null); setFigFrames([]); setFigListIsNodes(false); figDocRef.current = null; };
 
+  /** 비교한 수정본을 반영한다. undo 한 번으로 되돌아가고, 퍼블리셔가 정한 역할·잠금은 같은 요소에 남긴다. */
+  const applyImport = async (entry: { diff: ImportDiff; imported: FigImportResult; id: string }): Promise<void> => {
+    try {
+      await storeAssets(entry.imported.assets);
+      edit((current) => replaceDocument(current, keepLocalValues(current, entry.imported.document)));
+      setPageId(entry.imported.document.pages[0]!.id);
+      setSelectedIds([entry.id]);
+      setNotice(`수정본을 반영했습니다(변경 ${entry.diff.total}건). Ctrl+Z로 되돌릴 수 있습니다.`);
+    } catch (error) { setNotice(`반영 실패: ${message(error)}`); }
+    setPendingDiff(null);
+  };
+
   const importPendingFig = async (): Promise<void> => {
     if (!pendingFig) return;
     const id = figmaNodeId(figInput);
@@ -1131,6 +1159,17 @@ export function App(): JSX.Element {
     try {
       const imported = figDocRef.current ? importFigNode(figDocRef.current, id) : importFigFile(new Uint8Array(await pendingFig.arrayBuffer()), id);
       const first = imported.document.pages[0]!;
+      // 지금 문서에 같은 프레임이 있으면 수정본이다. 바로 덮지 않고 비교 창에서 바뀐 요소를 보여 주고 반영할지 고르게 한다.
+      const current = pageWith(docRef.current, id);
+      const diff = current ? diffImport(current, first, id) : null;
+      if (current && diff) {
+        setPendingDiff({ diff, imported, id });
+        const existing = [...diff.changed, ...diff.removed].map((change) => change.id).filter((nodeId) => current.objects[nodeId]);
+        setPageId(current.id);
+        if (existing.length) setSelectedIds(existing);
+        closeFigImport();
+        return;
+      }
       await storeAssets(imported.assets);
       setImportReport(imported.report);
       edit((current) => replaceDocument(current, imported.document)); setPageId(first.id); setSelectedIds([id]); fitCanvas(first);
@@ -1263,12 +1302,13 @@ export function App(): JSX.Element {
       <footer className="statusbar"><span>{notice}{recovery ? <button className="recovery-link" onClick={() => download('canvas-studio-recovery.json', recovery, 'application/json')}>복구본 다운로드</button> : null}</span><button className="renderer-toggle" title="렌더러 바꾸기: 자동(보이는 도형 3,000개 초과 시 Canvas) → DOM → Canvas" onClick={cycleRenderer}>{useCanvas ? 'Canvas' : 'DOM'}{rendererPref === 'auto' ? ' (자동)' : ''}</button> <span>{shapeCount} layers · {selected ? selected.name : liveSelection.length > 1 ? `${liveSelection.length}개 선택` : '선택 없음'}</span></footer>
 
       {pendingFig ? <div className="modal-backdrop"><section className="import-modal"><header><strong>Figma 프레임 가져오기</strong><button aria-label="닫기" onClick={closeFigImport}>×</button></header><p>{pendingFig.name}</p>{figListIsNodes ? <p className="import-notice" role="status">이 파일의 페이지 맨 위에는 프레임이 없습니다. {figFrames.length ? '아래 목록에서 맨 위 도형을 고르거나 ' : ''}가져올 노드의 Figma 링크나 node-id(예: 1:2)를 입력하세요.</p> : null}{figFrames.length ? <label className="field full"><span>{figListIsNodes ? `페이지 맨 위 도형 (${figFrames.length}개)` : `파일 안의 프레임 (${figFrames.length}개)`}</span><select value={figFrames.some((frame) => frame.id === figmaNodeId(figInput)) ? figmaNodeId(figInput)! : ''} onChange={(event) => setFigInput(event.target.value)}><option value="">{figListIsNodes ? '도형 고르기' : '프레임 고르기'}</option>{[...new Set(figFrames.map((frame) => frame.page))].map((pageName) => <optgroup key={pageName} label={pageName}>{figFrames.filter((frame) => frame.page === pageName).map((frame) => <option key={frame.id} value={frame.id}>{frame.name} · {figListIsNodes ? `${frame.type} · ` : ''}{frame.width}×{frame.height}{figListIsNodes ? ` · ${frame.id}` : ''}</option>)}</optgroup>)}</select></label> : null}<label className="field full"><span>또는 Figma 링크·node-id</span><input autoFocus placeholder="https://www.figma.com/design/...?node-id=779-23219" value={figInput} onChange={(event) => setFigInput(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void importPendingFig(); }} /></label><small>현재 프레임의 노드와 참조 컴포넌트를 로컬에서 읽습니다. 이미지·그라디언트·일부 벡터와 override의 표현은 아직 근사치입니다.</small><footer><button onClick={closeFigImport}>취소</button><button className="primary" disabled={importing} onClick={() => void importPendingFig()}>{importing ? '가져오는 중…' : '가져오기'}</button></footer></section></div> : null}
+      {pendingDiff ? <DiffDialog entry={pendingDiff} onSelect={(id) => { if (page.objects[id]) setSelectedIds([id]); }} onApply={() => void applyImport(pendingDiff)} onSkip={() => { setPendingDiff(null); setNotice('수정본을 반영하지 않았습니다. 문서는 그대로입니다.'); }} /> : null}
 
       {importReport ? <ImportReportModal report={importReport} onClose={() => setImportReport(null)} onDownload={() => download('import-report.json', JSON.stringify(importReport, null, 2), 'application/json')} /> : null}
 
       {codeOpen && exported ? <div className="modal-backdrop" onPointerDown={() => setCodeOpen(false)}><section className="code-modal" onPointerDown={(event) => event.stopPropagation()}><header><div><strong>{exported.name}.tsx · {exported.cssFile}</strong><span>선택한 요소의 React/TypeScript 초안과 CSS. 태그는 레이어 이름으로, 토큰은 CSS 변수로 나옵니다.</span></div><button aria-label="닫기" onClick={() => setCodeOpen(false)}>×</button></header>
         <div className="code-tabs" role="tablist">{(['tsx', 'css'] as const).map((tab) => <button key={tab} role="tab" aria-selected={codeTab === tab} className={codeTab === tab ? 'active' : ''} onClick={() => setCodeTab(tab)}>{tab === 'tsx' ? `${exported.name}.tsx` : exported.cssFile}</button>)}</div>
-        <pre><code>{codeTab === 'tsx' ? exported.code : exported.css}</code></pre><footer><button onClick={() => void navigator.clipboard.writeText(codeTab === 'tsx' ? exported.code : exported.css).then(() => setNotice(`${codeTab === 'tsx' ? 'TSX' : 'CSS'}를 복사했습니다.`))}>{codeTab === 'tsx' ? 'TSX' : 'CSS'} 복사</button><button onClick={() => { download(`${exported.name}.tsx`, exported.code, 'text/plain'); download(exported.cssFile, exported.css, 'text/css'); }}>TSX·CSS 다운로드</button><button className="primary" onClick={downloadCodeZip}>zip 받기{exported.assets.length ? ` (그림 ${exported.assets.length}개 포함)` : ''}</button></footer></section></div> : null}
+        <pre><code>{codeTab === 'tsx' ? exported.code : exported.css}</code></pre><footer><button onClick={() => void navigator.clipboard.writeText(codeTab === 'tsx' ? exported.code : exported.css).then(() => setNotice(`${codeTab === 'tsx' ? 'TSX' : 'CSS'}를 복사했습니다.`))}>{codeTab === 'tsx' ? 'TSX' : 'CSS'} 복사</button><button onClick={() => { download(`${exported.name}.tsx`, exported.code, 'text/plain'); download(exported.cssFile, exported.css, 'text/css'); }}>TSX·CSS 다운로드</button>{codeDelta ? <button onClick={() => downloadCodeZip(true)} title="지난번에 받은 zip과 견주어 바뀐 파일만 담습니다">변경분 zip ({codeDelta.files.length - 1 + codeDelta.assets.length}개 파일)</button> : null}<button className="primary" onClick={() => downloadCodeZip()}>zip 받기{exported.assets.length ? ` (그림 ${exported.assets.length}개 포함)` : ''}</button></footer></section></div> : null}
     </div>
   );
 }
@@ -1278,4 +1318,28 @@ function embeddedAssets(raw: string): AssetRecord[] {
   const value = JSON.parse(raw) as { assets?: Record<string, { mime?: unknown; base64?: unknown }> };
   if (!value.assets || typeof value.assets !== 'object') return [];
   return Object.entries(value.assets).flatMap(([id, item]) => typeof item?.mime === 'string' && typeof item.base64 === 'string' ? [{ id, mime: item.mime, bytes: base64ToBytes(item.base64) }] : []);
+}
+
+const CHANGE_LABELS: Record<ChangeKind, string> = { moved: '위치', resized: '크기', style: '스타일', text: '글자' };
+
+/**
+ * 수정본 비교 창. 바뀐 요소 목록(추가·삭제·바뀜과 바뀐 속성)을 보여 주고, 행을 누르면 캔버스에서 그 요소를 고른다.
+ * 반영은 undo 한 번으로 되돌릴 수 있고, 건너뛰기는 문서를 그대로 둔다.
+ */
+function DiffDialog({ entry, onSelect, onApply, onSkip }: { entry: { diff: ImportDiff; imported: FigImportResult; id: string }; onSelect: (id: string) => void; onApply: () => void; onSkip: () => void }): JSX.Element {
+  const { diff } = entry;
+  const rows = [
+    ...diff.changed.map((change) => ({ ...change, label: change.kinds.map((kind) => CHANGE_LABELS[kind]).join('·'), tone: 'changed' })),
+    ...diff.added.map((change) => ({ ...change, label: '추가', tone: 'added' })),
+    ...diff.removed.map((change) => ({ ...change, label: '삭제', tone: 'removed' }))
+  ];
+  return (
+    <div className="modal-backdrop"><section className="import-modal diff-modal" role="dialog" aria-label="디자인 수정본 비교">
+      <header><strong>디자인 수정본 비교</strong><button aria-label="닫기" onClick={onSkip}>×</button></header>
+      <p className="diff-summary" role="status">{diff.total === 0 ? '변경 0건. 지금 문서와 같습니다.' : `변경 ${diff.total}건 · 바뀜 ${diff.changed.length} · 추가 ${diff.added.length} · 삭제 ${diff.removed.length}`}</p>
+      {rows.length ? <ul className="diff-list">{rows.map((row) => <li key={`${row.tone}-${row.id}`}><button className={`diff-row ${row.tone}`} data-node-id={row.id} onClick={() => onSelect(row.id)}><span className="diff-name">{row.name}</span><span className="diff-kind">{row.label}</span></button></li>)}</ul> : null}
+      <small>반영하면 문서가 수정본으로 바뀌고(역할·잠금은 남음) Ctrl+Z로 되돌릴 수 있습니다. 바뀐 요소는 캔버스에서 선택되어 보입니다.</small>
+      <footer><button onClick={onSkip}>건너뛰기</button>{diff.total ? <button className="primary" onClick={onApply}>반영</button> : null}</footer>
+    </section></div>
+  );
 }
