@@ -9,6 +9,8 @@
 - `fig-import` 가져오기를 누르면 창이 닫히고 문서가 바뀌며, 상태 표시줄에 `N개 요소 · 인스턴스 … · override …` 요약이 뜬다.
 - `fig-report` 미지원·근사 항목이 있으면 가져오기 보고서 창(`.report-modal`)이 뜨고 JSON으로 받을 수 있다.
 - `fig-autosave` 가져온 문서가 자동 저장본이 된다.
+- `fig-reimport` 지금 문서에 있는 프레임(같은 Figma node-id)을 다시 가져오면 문서를 바로 덮지 않고 **디자인 수정본 비교** 창(`.diff-modal`)이 뜬다. `변경 N건 · 바뀜 · 추가 · 삭제`와 요소별 바뀐 속성(위치·크기·스타일·글자)이 나오고, 바뀐 요소는 캔버스에서 선택된다. **반영**은 undo 한 번으로 되돌아가고 퍼블리셔가 고른 웹 역할·잠금을 남긴다. **건너뛰기**는 문서를 그대로 둔다.
+- `fig-delta-zip` zip을 받으면 `export-manifest.json`(파일 지문, 그림 파일, 노드 id → 파일·클래스)이 들어가고 브라우저에 기준으로 남는다. 다음에 코드 창을 열면 **변경분 zip (N개 파일)**이 바뀐 파일과 새 그림, 대응표만 담는다.
 
 ## How to get to it (user POV)
 
@@ -29,6 +31,9 @@ Preconditions:
 - **증거.** 스크린샷, `summary.json`.
 
 ## Gotchas
+
+- `.fig` 수정본을 손으로 만들 수 없으니 수정본 흐름은 거꾸로 시험한다. 가져온 문서를 **JSON 저장**으로 받아 글자·색을 고치거나 요소를 더해 **열기**로 열고, 원본 `.fig`를 다시 가져오면 원본이 그 문서의 수정본이 된다(비교 계산은 방향과 상관없이 같다). PR-6의 lane 스크립트가 이렇게 한다.
+- 변경분 zip의 기준 대응표는 `localStorage`의 `canvas-studio-manifest:<문서 이름>:<루트 id>`다. 문서 이름을 바꾸면 기준이 없어 변경분 버튼이 나오지 않는다.
 
 - **원본 `.fig`는 저장소에 없다**(`.gitignore`가 `*.fig` 제외, 사용자 디자인 데이터). `VERIFY_FIG_FILE`이 없으면 이 여정은 이유와 함께 `FAIL`이고, `all`은 이 여정을 빼고 돈다.
 - 공개 샘플은 파서 저장소 `OpenFig-org/openfig-core`의 `test-fixtures/`에 있다(라이선스 파일 없음, 저장소 밖에 받아 로컬 시험에만 쓴다). 2026-11-24 확인: `OpenFigs.fig`(48KB, 프레임 1개) PASS. `vector-network/coloradjusted.fig`(2.2MB)는 페이지 맨 위가 프레임이 아닌 `ROUNDED_RECTANGLE`(id `1:2`, 색 보정한 그림 채우기)뿐이다. 브랜치 `fix/fig-import-frameless-paintfilter` 이후로는 `VERIFY_FIG_NODE` 없이도(후보 목록의 `1:2`를 고름), `VERIFY_FIG_NODE=1:2`로도 PASS이고 보고서에 `근사한 그림 색 보정 (1)`이 뜬다. 그 전 코드에서는 node-id 없이 `FAIL`이 맞다.

@@ -10,6 +10,7 @@ import { nodesToSvg } from './svgExport';
 import { safeUrl } from './prototype';
 import { fontsCss } from './webFonts';
 import { glyphKey } from './glyphs';
+import { crc32 } from './zip';
 import { altText, boxElement, cleanName, controlState, fieldControl, fieldKind, firstText, hasRole, headingElement, headingLevels, inputElement, isIcon, selectBox, textElement, VISUALLY_HIDDEN, type ControlState, type Element, type FieldKind, type HeadingLevel } from './exportMarkup';
 
 const JUSTIFY_CSS = { start: 'flex-start', center: 'center', end: 'flex-end', 'space-between': 'space-between' } as const;
@@ -403,10 +404,14 @@ function controlProps(context: RenderContext, node: DesignNode): { value: string
 interface ExportState {
   doc: DesignDocument; plans: Map<string, ComponentPlan>; names: Set<string>; classes: Set<string>; rules: CssRule[]; vars: TokenVars;
   images: Map<string, string>; assets: Set<string>; missing: Set<string>; assetFile: (assetId: string) => string; hasAsset: (assetId: string) => boolean; usesId: boolean;
-  flow: { margins: ReadonlyMap<string, FlowMargin>; inferred: ReadonlySet<string>; zIndex: ReadonlyMap<string, number>; gutters: ReadonlySet<string> };
+  flow: { margins: ReadonlyMap<string, FlowMargin>; inferred: ReadonlySet<string>; zIndex: ReadonlyMap<string, number>; gutters: ReadonlySet<string>; wrappers?: ReadonlySet<string> };
   illustrations: ReadonlySet<string>; generated: Map<string, { file: string; data: string }>;
   /** 그림 id → 사람이 읽는 파일 이름(레이어 이름-해시 앞 6자.확장자). 처음 쓴 도형의 이름으로 정한다. */
   assetNames: Map<string, string>;
+  /** 내보낸 루트(선택한 도형) id. */
+  rootId: string;
+  /** Figma 노드 id → 그 요소를 낸 파일 주인(화면·컴포넌트 이름)과 클래스. export-manifest.json에 쓴다. */
+  nodeClasses: Map<string, { owner: string; className: string }>;
 }
 
 /** 내보내기가 만든 파일(일러스트 SVG)을 가리키는 그림 키. 저장소 그림 id와 섞이지 않게 앞에 붙인다. */
@@ -851,6 +856,8 @@ function renderNode(node: DesignNode, parent: DesignNode | null, depth: number, 
   const element = elementOf(node, phrasing, context);
   if (root) context.rootTag = element.tag;
   const className = root ? context.block : elementClass(context, node, element);
+  // 흐름 배치가 새로 만든 묶음(Row, Column)은 디자인에 없는 요소라 대응표에 넣지 않는다.
+  if (!context.state.flow.wrappers?.has(node.id)) context.state.nodeClasses.set(node.id, { owner: context.owner.name, className });
   const masking = element.tag === 'img' || node.boolOp ? null : maskPlan(context, node);
   addRule(context, className, node, parent, element, masking?.self ? maskStyle(node, masking.self) : {});
   const clicks = root ? [] : clickAttrs(context, node, element.tag);
@@ -1406,7 +1413,7 @@ export function exportTsx(doc: DesignDocument, pageId: string, selectedId: strin
   const page = doc.pages.find((item) => item.id === pageId);
   const root = page?.objects[selectedId];
   if (!page || !root) throw new Error('Select a node to export');
-  const state: ExportState = { doc, plans: new Map(), names: new Set(), classes: new Set(), rules: [], vars: tokenVars(doc), images: new Map(), assets: new Set(), missing: new Set(), assetFile: options.assetFile ?? ((id) => id), hasAsset: options.hasAsset ?? (() => true), usesId: false, flow: { margins: new Map(), inferred: new Set(), zIndex: new Map(), gutters: new Set() }, illustrations: new Set(), generated: new Map(), assetNames: new Map() };
+  const state: ExportState = { doc, plans: new Map(), names: new Set(), classes: new Set(), rules: [], vars: tokenVars(doc), images: new Map(), assets: new Set(), missing: new Set(), assetFile: options.assetFile ?? ((id) => id), hasAsset: options.hasAsset ?? (() => true), usesId: false, flow: { margins: new Map(), inferred: new Set(), zIndex: new Map(), gutters: new Set() }, illustrations: new Set(), generated: new Map(), assetNames: new Map(), nodeClasses: new Map(), rootId: selectedId };
   const componentId = root.componentId ?? (root.componentSet ? Object.values(doc.components).find((item) => item.setId === root.id)?.id : undefined);
   if (componentId && (root.mainInstance || root.componentSet)) {
     const plan = ensurePlan(state, componentId);
@@ -1496,8 +1503,46 @@ function splitFiles(state: ExportState, screen?: { owner: Owner; code: string[] 
   if (plans.length) files.push({ path: 'components/index.ts', data: `${plans.map((plan) => `export * from './${plan.name}';`).join('\n')}\n` });
   // 일러스트 SVG는 코드가 import하는 그림 파일이다(저장소의 그림과 달리 내보내기가 만든다).
   for (const { file, data } of state.generated.values()) files.push({ path: `assets/${file}`, data });
-  return files;
+  const headed = files.map((file) => ({ ...file, data: withHeader(file.path, file.data) }));
+  return [...headed, manifestFile(state, headed, screen?.owner.name)];
 }
+
+/** 생성 파일 머리말. 다시 내보내면 덮어쓰므로 직접 고치지 말고 밖에서 확장하라고 알린다. */
+const GENERATED_NOTE = 'Canvas Studio가 만든 파일입니다. 다시 내보내면 덮어쓰므로 직접 고치지 말고, 쓰는 쪽에서 className·props로 확장하세요.';
+
+function withHeader(path: string, data: string): string {
+  if (path.endsWith('.tsx') || path.endsWith('.ts')) return `// ${GENERATED_NOTE}
+${data}`;
+  if (path.endsWith('.css')) return `/* ${GENERATED_NOTE} */
+${data}`;
+  return data;
+}
+
+/** 파일 내용의 짧은 지문(CRC-32 16진수). 다음 내보내기가 바뀐 파일만 고를 때 비교한다. */
+export function contentHash(data: string | Uint8Array): string {
+  return crc32(typeof data === 'string' ? new TextEncoder().encode(data) : data).toString(16).padStart(8, '0');
+}
+
+/**
+ * 내보내기 대응표(export-manifest.json). 파일마다 지문, 코드가 쓰는 그림 파일, Figma 노드 id → 파일·클래스다.
+ * 수정본을 다시 내보낼 때 이전 대응표와 견주어 바뀐 파일만 담은 zip(변경분 zip)을 만든다.
+ */
+export interface ExportManifest { version: 1; root: string; files: Record<string, string>; assets: Record<string, string>; nodes: Record<string, { file: string; className: string }> }
+
+function manifestFile(state: ExportState, files: readonly ExportFile[], screen: string | undefined): ExportFile {
+  const fileOf = (owner: string): string => (owner === screen ? `${owner}.tsx` : `components/${owner}.tsx`);
+  const manifest: ExportManifest = {
+    version: 1,
+    root: state.rootId,
+    files: Object.fromEntries(files.map((file) => [file.path, contentHash(file.data)])),
+    assets: Object.fromEntries([...state.assets].map((id) => [`assets/${assetPath(state, id)}`, id])),
+    nodes: Object.fromEntries([...state.nodeClasses].map(([id, { owner, className }]) => [id, { file: fileOf(owner), className }]))
+  };
+  return { path: MANIFEST_PATH, data: `${JSON.stringify(manifest, null, 2)}
+` };
+}
+
+export const MANIFEST_PATH = 'export-manifest.json';
 
 /** 파일 하나(TSX와 CSS). folder는 파일이 놓일 폴더, up은 그 폴더에서 묶음 맨 위까지, components는 컴포넌트 폴더까지의 경로다. */
 function ownerFiles(state: ExportState, owner: Owner, code: string[], folder: string, up: string, components: string): ExportFile[] {

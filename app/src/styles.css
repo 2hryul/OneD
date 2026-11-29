@@ -211,3 +211,12 @@
 .ruler-top .ruler-band{top:0;bottom:0}.ruler-left .ruler-band{left:0;right:0}
 .zoom-controls .zoom-value{min-width:42px;font-size:10px}
 .layer-rename{flex:1;min-width:0;height:22px;padding:2px 5px;border:1px solid #6575f4;border-radius:4px;background:#2b303d;color:#eef1f8;font-size:11px}
+
+.diff-summary { margin: 12px 0 8px; font-weight: 600; }
+.diff-list { max-height: 320px; margin: 0 0 12px; padding: 0; overflow: auto; list-style: none; border: 1px solid #3a4256; border-radius: 8px; }
+.diff-row { display: flex; width: 100%; justify-content: space-between; gap: 12px; padding: 8px 12px; border: 0; border-bottom: 1px solid #2f3647; background: transparent; color: inherit; text-align: left; cursor: pointer; }
+.diff-row:hover, .diff-row:focus-visible { background: #2c3344; }
+.diff-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.diff-kind { flex-shrink: 0; color: #9fb4ff; }
+.diff-row.added .diff-kind { color: #7ee2a8; }
+.diff-row.removed .diff-kind { color: #ff9b9b; }
