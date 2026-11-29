@@ -63,6 +63,15 @@ function figGradient(sink: StyleSink, node: FigNode, nodeId: string, paint: FigP
   const width = node.size?.x ?? 1;
   const height = node.size?.y ?? 1;
   const kind = paint.type === 'GRADIENT_LINEAR' ? 'linear' : 'radial';
+  const stopsOf = (): GradientStop[] => (paint.stops ?? []).map((stop) => ({ offset: stop.position, color: figColor(stop.color) }));
+  // Figma REST는 행렬 대신 상자 비율 좌표의 핸들(시작, 끝, 폭)을 준다.
+  const handles = (paint as { gradientHandles?: Array<{ x: number; y: number }> }).gradientHandles;
+  if (handles && handles.length >= 3) {
+    const [start, end, side] = handles as [{ x: number; y: number }, { x: number; y: number }, { x: number; y: number }];
+    if (kind === 'linear') return { type: 'linear', from: start, to: end, stops: stopsOf(), ...opacity };
+    const radius = (point: { x: number; y: number }): number => Math.hypot((point.x - start.x) * width, (point.y - start.y) * height);
+    return { type: 'radial', center: start, radius: { x: radius(end) / width, y: radius(side) / height }, stops: stopsOf(), ...opacity };
+  }
   const geometry = paint.transform ? resolveGradientGeometry({ type: kind, transform: paint.transform }, width, height) : null;
   const stops: GradientStop[] = (paint.stops ?? []).map((stop) => ({ offset: stop.position, color: figColor(stop.color) }));
   if (!geometry) { issue(sink, node, nodeId, 'paint-unsupported', `${paint.type} 기하 해석 실패`); return null; }

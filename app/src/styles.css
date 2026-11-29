@@ -11,6 +11,11 @@
 .import-modal footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
 .import-modal footer button { min-height: 32px; padding: 0 13px; border: 1px solid #454b5a; border-radius: 6px; background: #2a2e3a; color: #e9ecf5; font-size: 11px; }
 .import-modal footer .primary { border-color: #6575f4; background: #6575f4; color: white; }
+.import-modal .form-error, .import-modal .import-progress { margin: 0 0 12px; line-height: 1.5; white-space: normal; }
+.import-modal .import-progress { color: #aab8ff; }
+.figma-link-modal select { width: 100%; min-height: 31px; padding: 6px 8px; border: 1px solid #434a5a; border-radius: 6px; background: #2b303d; color: #eef1f8; font-size: 11px; }
+.figma-token-row { display: flex; justify-content: space-between; align-items: center; margin: -4px 0 12px; color: #aeb5c6; font-size: 11px; }
+.figma-token-row label { display: flex; align-items: center; gap: 6px; }
 .import-modal .import-notice { margin: 0 0 14px; padding: 9px 11px; border: 1px solid #6b5a2e; border-radius: 6px; background: #3a3220; color: #f3dfa6; line-height: 1.5; white-space: normal; }
 .import-modal select { width: 100%; min-height: 31px; padding: 6px 8px; border: 1px solid #434a5a; border-radius: 6px; outline: 0; background: #2b303d; color: #eef1f8; font: inherit; font-size: 11px; }
 .import-modal select:focus { border-color: #7788ff; }

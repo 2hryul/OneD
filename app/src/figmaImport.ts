@@ -114,6 +114,14 @@ function nodeId(node: FigNode): string {
   return guidId(node.guid);
 }
 
+/**
+ * 가져온 문서에서 이 노드 id의 마지막 칸. 보통 Figma 노드 id이고, Figma REST가 준 인스턴스 안 노드(id "I1:2;3:4")는
+ * 컴포넌트 안 노드 id(3:4)다. 그래야 .fig에서 인스턴스를 펼친 id(인스턴스/3:4)와 같아 메인 연결과 수정본 비교가 맞는다.
+ */
+function pathId(node: FigNode): string {
+  return (node as { pathId?: string }).pathId ?? nodeId(node);
+}
+
 function guidId(guid: Guid): string {
   return `${guid.sessionID}:${guid.localID}`;
 }
@@ -332,7 +340,7 @@ function walk(state: WalkState, input: WalkInput): void {
   // 불리언 연산 등 벡터로 바꾼 노드의 자식(피연산자)은 이미 경로에 들어 있으므로 따로 가져오지 않는다.
   if (!isContainer(converted)) return;
   for (const child of childrenOf(state.fig, nodeId(source))) {
-    walk(state, { source: child, id: `${id}/${nodeId(child)}`, parentId: id, world, isRoot: false, symbolTrail: input.symbolTrail, overrides: remaining, parentLayout: converted.layout, props: input.props, modes, scope: effective.type === 'SYMBOL' ? scopeOf(state.fig, source) : input.scope });
+    walk(state, { source: child, id: `${id}/${pathId(child)}`, parentId: id, world, isRoot: false, symbolTrail: input.symbolTrail, overrides: remaining, parentLayout: converted.layout, props: input.props, modes, scope: effective.type === 'SYMBOL' ? scopeOf(state.fig, source) : input.scope });
   }
   if (instance) {
     const assignments = [source, ...own.map((item) => item.patch)].map((patch) => (patch as unknown as { componentPropAssignments?: FigPropAssignment[] }).componentPropAssignments);
@@ -342,7 +350,9 @@ function walk(state: WalkState, input: WalkInput): void {
     // 편집기에서 속성 값을 고칠 수 있도록 이 인스턴스가 정한 값을 인스턴스 루트에 남긴다(글자·보이기는 이미 적용돼 있다).
     const propValues = instanceValues(scope, collectProps(undefined, scope, assignments));
     if (propValues) converted.propValues = propValues;
-    expandInstance(state, shaped, id, world, { trail: input.symbolTrail, own: instance.own, remaining, layout: converted.layout, props, modes, scope });
+    // Figma REST에서 받은 인스턴스는 자식이 이미 펼쳐져 위에서 가져왔다. 메인을 가져와 연결할 수 있게 컴포넌트만 기록한다.
+    if ((source as { restResolved?: boolean }).restResolved && symbolGuid) { state.report.expandedInstances++; state.instanceSymbols.set(id, guidId(symbolGuid)); }
+    else expandInstance(state, shaped, id, world, { trail: input.symbolTrail, own: instance.own, remaining, layout: converted.layout, props, modes, scope });
   }
 }
 
@@ -432,7 +442,8 @@ function vectorPaths(state: WalkState, node: FigNode, id: string, width: number,
   let paths: NonNullable<NodeInput['vectorPaths']> = [];
   let reason = '경로 없음';
   try {
-    const geometry = resolveVectorNodePaths(state.fig, node);
+    // Figma REST에서 받은 노드는 SVG 경로(fillGeometry)를 이미 갖고 있다.
+    const geometry = (node as { restGeometry?: ReturnType<typeof resolveVectorNodePaths> }).restGeometry ?? resolveVectorNodePaths(state.fig, node);
     paths = [
       ...geometry.fill.map((path) => ({ d: path.svgPath, fill: solidHex(path.paints ?? node.fillPaints, '#000000') })),
       ...geometry.stroke.map((path) => ({ d: path.svgPath, fill: 'none', stroke: solidHex(path.paints ?? node.strokePaints, '#000000'), strokeWidth: node.strokeWeight ?? 1 }))
