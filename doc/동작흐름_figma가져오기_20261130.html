@@ -1,0 +1,464 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Figma 가져오기 동작 흐름</title>
+<style>
+  :root {
+    --ink: #1f2430;
+    --muted: #5d6475;
+    --line: #d9dde6;
+    --paper: #ffffff;
+    --desk: #e9ebf0;
+    --shared: #f3f4f7;
+    --shared-ink: #3a4152;
+    --design: #2563c9;
+    --design-bg: #eef4ff;
+    --design-line: #c5d8fb;
+    --comp: #7a3fc4;
+    --comp-bg: #f5effd;
+    --comp-line: #ddc9f6;
+    --fix: #b45309;
+    --warn: #b42318;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    background: var(--desk);
+    color: var(--ink);
+    font-family: "Pretendard", "Malgun Gothic", "Apple SD Gothic Neo", "Segoe UI", sans-serif;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  /* A4 세로 한 장. 화면에서는 종이처럼 가운데에 두고, 인쇄할 때는 여백 없이 한 장에 맞춘다. */
+  .page {
+    width: 210mm;
+    height: 297mm;
+    margin: 8mm auto;
+    padding: 11mm 11mm 9mm;
+    background: var(--paper);
+    box-shadow: 0 2px 12px rgba(20, 24, 40, .14);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  @page { size: A4 portrait; margin: 0; }
+  @media print {
+    body { background: none; }
+    .page { margin: 0; box-shadow: none; }
+  }
+
+  header { display: flex; justify-content: space-between; align-items: flex-end; border-bottom: 2px solid var(--ink); padding-bottom: 2.5mm; }
+  h1 { margin: 0; font-size: 17pt; letter-spacing: -.3px; }
+  .sub { margin: 1mm 0 0; color: var(--muted); font-size: 8.5pt; }
+  .legend { display: flex; gap: 3mm; font-size: 7.5pt; color: var(--muted); white-space: nowrap; }
+  .legend span { display: inline-flex; align-items: center; gap: 1.2mm; }
+  .sw { width: 3mm; height: 3mm; border-radius: .6mm; display: inline-block; }
+
+  /* 단계 표: 왼쪽 단계 이름 + Design 열 + Component 열. 공통 단계는 두 열을 합친다. */
+  .flow { flex: 1; display: grid; grid-template-columns: 17mm 1fr 1fr; column-gap: 3mm; row-gap: 0; margin-top: 3mm; align-content: start; }
+  .lane-head { font-size: 9pt; font-weight: 700; text-align: center; padding: 1.6mm 0; border-radius: 1.5mm 1.5mm 0 0; color: #fff; }
+  .lane-head.design { background: var(--design); }
+  .lane-head.comp { background: var(--comp); }
+  .lane-head small { font-weight: 400; opacity: .85; margin-left: 1mm; }
+
+  .stage { font-size: 7.5pt; color: var(--muted); padding-top: 1.6mm; line-height: 1.25; }
+  .stage b { display: block; color: var(--ink); font-size: 8.5pt; }
+  .stage i { font-style: normal; display: inline-block; background: var(--ink); color: #fff; border-radius: 50%; width: 4.2mm; height: 4.2mm; line-height: 4.2mm; text-align: center; font-size: 7pt; margin-bottom: .8mm; }
+
+  .card { border: 1px solid var(--line); border-radius: 1.6mm; padding: 2mm 2.6mm; font-size: 8pt; line-height: 1.42; background: #fff; }
+  .card h3 { margin: 0 0 .8mm; font-size: 8.8pt; }
+  /* 공통 칸 안의 두 묶음은 Design·Component 열로 오해하지 않게 세로 점선으로 나눈다. */
+  .card.shared .row-flex > div + div { border-left: 1px dashed #c3c7d1; padding-left: 2.6mm; }
+  .card ul { margin: 0; padding-left: 3.6mm; }
+  .card li { margin: .15mm 0; }
+  .card code { font-family: Consolas, "D2Coding", monospace; font-size: 7pt; background: rgba(0,0,0,.05); padding: 0 .6mm; border-radius: .5mm; white-space: nowrap; }
+  .card.design { background: var(--design-bg); border-color: var(--design-line); }
+  .card.design h3 { color: var(--design); }
+  .card.comp { background: var(--comp-bg); border-color: var(--comp-line); }
+  .card.comp h3 { color: var(--comp); }
+  .card.shared { grid-column: 2 / 4; background: var(--shared); color: var(--shared-ink); }
+  .card.shared h3 { color: var(--ink); }
+  .row-flex { display: flex; gap: 2mm; align-items: stretch; }
+  .row-flex > div { flex: 1; }
+  .pill { display: inline-block; border: 1px solid var(--line); background: #fff; border-radius: 3mm; padding: .2mm 1.6mm; margin: .3mm .4mm 0 0; font-size: 7pt; white-space: nowrap; }
+  .num { font-weight: 700; }
+
+  .fix { color: var(--fix); font-weight: 700; }
+  .warn { color: var(--warn); font-weight: 700; }
+
+  /* 단계 사이 화살표. 공통 단계는 가운데 하나, 나뉜 단계는 열마다 하나. */
+  .arrow { height: 4.2mm; display: flex; align-items: center; justify-content: center; color: #9aa1b2; font-size: 8pt; }
+  .arrow.span { grid-column: 2 / 4; }
+  .arrow::before { content: "▼"; }
+  /* 공통 칸과 나뉜 칸 사이(갈라짐·합쳐짐)는 가운데 화살표 하나로 둔다. */
+  .arrow.join::before { content: "▼ 합쳐짐"; font-size: 7pt; }
+  .arrow.fork::before { content: "▼ 나뉨"; font-size: 7pt; }
+
+  .metrics { display: grid; grid-template-columns: repeat(6, 1fr); gap: 1.6mm; margin-top: 1.2mm; }
+  .metric { background: #fff; border: 1px solid var(--line); border-radius: 1.4mm; padding: 1.2mm; text-align: center; }
+  .metric b { display: block; font-size: 11pt; color: var(--ink); }
+  .metric span { font-size: 6.6pt; color: var(--muted); }
+
+  /* 2쪽: 다이어그램. 인쇄하면 새 장에서 시작한다. */
+  .page + .page { break-before: page; }
+  .diagram { flex: 1; min-height: 0; margin-top: 3mm; display: flex; }
+  .diagram svg { width: 100%; height: 100%; }
+  .diagram .lane-d { fill: var(--design-bg); stroke: var(--design-line); }
+  .diagram .lane-c { fill: var(--comp-bg); stroke: var(--comp-line); }
+  .diagram .head-d { fill: var(--design); }
+  .diagram .head-c { fill: var(--comp); }
+  .diagram .head-t { fill: #fff; font-size: 12px; font-weight: 700; }
+  .diagram .head-t tspan.s { font-weight: 400; font-size: 10px; opacity: .9; }
+  .diagram rect.n { stroke-width: 1.2; rx: 5; }
+  .diagram .nd { fill: #fff; stroke: var(--design); }
+  .diagram .nc { fill: #fff; stroke: var(--comp); }
+  .diagram .ns { fill: var(--shared); stroke: #9aa1b2; }
+  .diagram .nw { fill: #fff5f4; stroke: var(--warn); stroke-dasharray: 4 3; }
+  .diagram .nx { fill: #fff; stroke: var(--comp); stroke-dasharray: 4 3; }
+  .diagram .tt { font-size: 11.5px; font-weight: 700; fill: var(--ink); text-anchor: middle; }
+  .diagram .ts { font-size: 9.5px; fill: var(--muted); text-anchor: middle; }
+  .diagram .tf { fill: var(--fix); }
+  .diagram .tw { fill: var(--warn); }
+  .diagram .e { fill: none; stroke: #7d8496; stroke-width: 1.3; marker-end: url(#arrow); }
+  .diagram .e.cross { stroke: var(--comp); stroke-dasharray: 5 3; marker-end: url(#arrow-c); }
+  .diagram .e.bi { marker-start: url(#arrow-s); }
+  .diagram .el { font-size: 9px; fill: var(--muted); }
+
+  footer { margin-top: 2mm; padding-top: 1.6mm; border-top: 1px solid var(--line); display: flex; justify-content: space-between; font-size: 6.8pt; color: var(--muted); }
+
+  /* 폰 폭: 종이 크기를 풀고 한 열로 쌓는다(인쇄 결과에는 영향 없음). */
+  @media screen and (max-width: 820px) {
+    .page { width: auto; height: auto; margin: 0; padding: 16px; box-shadow: none; overflow: visible; }
+    header { flex-direction: column; align-items: flex-start; gap: 6px; }
+    .legend { flex-wrap: wrap; white-space: normal; }
+    .flow { grid-template-columns: 1fr; }
+    .lane-head, .arrow.join, .arrow.fork { display: none; }
+    .card.shared, .arrow.span { grid-column: auto; }
+    .stage { padding-top: 10px; }
+    .metrics { grid-template-columns: repeat(3, 1fr); }
+  }
+</style>
+</head>
+<body>
+<main class="page">
+  <header>
+    <div>
+      <h1>Figma → Canvas Studio → React 코드 동작 흐름</h1>
+      <p class="sub">예시: MUI for Figma · <b>Welcome</b> 프레임(1440×850) · Figma 링크(REST) 가져오기 · 2026-11-30</p>
+    </div>
+    <div class="legend">
+      <span><i class="sw" style="background:var(--design)"></i>Design</span>
+      <span><i class="sw" style="background:var(--comp)"></i>Component</span>
+      <span><i class="sw" style="background:#c9ccd5"></i>공통</span>
+      <span class="fix">⚙ 이번 수정</span>
+      <span class="warn">⚠ 한계</span>
+    </div>
+  </header>
+
+  <section class="flow">
+    <!-- 1. 입력 -->
+    <div class="stage"><i>1</i><b>입력</b>소스 선택</div>
+    <div class="card shared">
+      <div class="row-flex">
+        <div><h3>.fig 로컬 복사본</h3><code>readFigFile</code> → 프레임 목록 <code>listFigFrames</code> → 선택</div>
+        <div><h3>Figma 링크 + 개인 토큰 (REST)</h3><code>parseFigmaLink</code> → <span class="fix">⚙ 노드 종류 확인</span> <code>/nodes?depth=2</code><br>페이지면 <span class="fix">⚙ 그 페이지의 프레임 목록</span>을 보여 주고 고르게 함</div>
+      </div>
+    </div>
+    <div></div><div class="arrow fork" style="grid-column:2/4"></div>
+
+    <!-- 공통 입력 다음부터 데이터가 두 갈래로 나뉜다. 열 머리는 여기서 시작한다. -->
+    <div></div>
+    <div class="lane-head design">Design <small>화면을 이루는 도형·스타일</small></div>
+    <div class="lane-head comp">Component <small>재사용 단위·디자인 시스템</small></div>
+
+    <!-- 2. 수집 -->
+    <div class="stage"><i>2</i><b>수집</b>Figma API</div>
+    <div class="card design">
+      <h3>프레임 트리·그림</h3>
+      <ul>
+        <li><code>GET /nodes?geometry=paths</code> 선택 프레임 전체 트리</li>
+        <li><code>GET /images</code> → 그림 파일 (이번 예시 0개)</li>
+      </ul>
+    </div>
+    <div class="card comp">
+      <h3>인스턴스가 쓰는 메인</h3>
+      <ul>
+        <li><code>mainsToFetch</code> 컴포넌트 세트를 최대 3단계 추가 요청</li>
+        <li>다른 파일(라이브러리)의 컴포넌트는 받지 않음</li>
+      </ul>
+    </div>
+    <div></div><div class="arrow"></div><div class="arrow"></div>
+
+    <!-- 3. 원본 데이터 -->
+    <div class="stage"><i>3</i><b>Figma 원본</b>받은 데이터</div>
+    <div class="card design">
+      <h3>디자인 노드</h3>
+      <span class="pill">프레임 <span class="num">13</span></span><span class="pill">텍스트 <span class="num">12</span></span><span class="pill">벡터 <span class="num">4</span></span><span class="pill">이미지 <span class="num">0</span></span>
+      <ul style="margin-top:.8mm">
+        <li>Auto Layout(방향·간격·여백·늘이기)</li>
+        <li>채우기·선·모서리·효과</li>
+        <li>텍스트: 글꼴, 색 + <b>투명도 87·60·38%</b>, 대문자 2, 밑줄 2, 글머리표 목록 2, 링크 2</li>
+      </ul>
+    </div>
+    <div class="card comp">
+      <h3>컴포넌트·디자인 시스템</h3>
+      <ul>
+        <li>컴포넌트 세트 <code>&lt;Button&gt;</code> · variant 2<br>Large / <b>Primary</b>·<b>Secondary</b> / Outlined</li>
+        <li>인스턴스 <span class="num">6</span> (버튼 2 + 안의 아이콘 4)</li>
+        <li>외부 라이브러리 아이콘 2 (Chevron Left·Right) — 받지 않음</li>
+        <li>텍스트 스타일 <span class="num">5</span> · 변수 참조 <span class="num">18</span> (계산된 값만)</li>
+      </ul>
+    </div>
+    <div></div><div class="arrow join" style="grid-column:2/4"></div>
+
+    <!-- 4. 형식 맞추기 -->
+    <div class="stage"><i>4</i><b>형식 통일</b>REST → kiwi</div>
+    <div class="card shared">
+      <h3><code>restToFig</code> — REST 응답을 .fig와 같은 kiwi 문서로 바꿈 (이후 두 경로가 같은 변환기를 씀)</h3>
+      <span class="fix">⚙</span> 새로 옮기는 텍스트 필드: <code>textCase</code> · <code>textDecoration</code> · <code>lineTypes → textData.lines</code> · 구간 override의 대소문자·밑줄
+    </div>
+    <div></div><div class="arrow fork" style="grid-column:2/4"></div>
+
+    <!-- 5. 가져오기 변환 -->
+    <div class="stage"><i>5</i><b>가져오기</b><code style="font-size:6.6pt">importFigNode</code></div>
+    <div class="card design">
+      <h3>도형으로 변환</h3>
+      <ul>
+        <li><span class="fix">⚙</span> 루트 검사: 크기 없음·페이지면 거부</li>
+        <li><span class="fix">⚙</span> 좌표 <code>placeBox</code>: <code>-0</code> → <code>0</code></li>
+        <li>Auto Layout·Grid·제약 → 레이아웃</li>
+        <li>채우기·선·효과·마스크</li>
+        <li><span class="fix">⚙</span> 텍스트 <code>figTextStyle</code>: 대소문자·밑줄·문단 목록·구간 색 투명도</li>
+      </ul>
+    </div>
+    <div class="card comp">
+      <h3>인스턴스 처리</h3>
+      <ul>
+        <li>인스턴스 펼치기 <span class="num">6</span> / 못 찾음 0 → 펼친 도형은 Design 트리에 합류</li>
+        <li>override 적용, variant 속성 읽기</li>
+        <li><span class="warn">⚠</span> 컴포넌트 연결 <b>0</b> · 연결된 인스턴스 <b>0</b></li>
+        <li><span class="warn">⚠</span> 변수 → 토큰 <b>0</b>, 텍스트 스타일 이름은 버림</li>
+      </ul>
+    </div>
+    <div></div><div class="arrow join" style="grid-column:2/4"></div>
+
+    <!-- 6. 문서 -->
+    <div class="stage"><i>6</i><b>문서</b>편집 단위</div>
+    <div class="card shared">
+      <div class="row-flex">
+        <div><h3>Canvas Studio 문서 <code>DesignDocument v5</code></h3>노드 <span class="num">35</span> · 가져오기 경고 <b>0</b> (수정 전 텍스트 근사 2) · 공통 스타일 규칙 <code>styleCss.ts</code></div>
+        <div><h3>자동 저장</h3>IndexedDB 저장 → 새로 고침 시 <code>parseDocument</code> 검증 후 복원 (저장 왕복 일치)</div>
+      </div>
+    </div>
+    <div></div><div class="arrow fork" style="grid-column:2/4"></div>
+
+    <!-- 7. 출력 -->
+    <div class="stage"><i>7</i><b>출력</b>렌더·내보내기</div>
+    <div class="card design">
+      <h3>화면 마크업·스타일</h3>
+      <ul>
+        <li>편집기: DOM <code>canvas.tsx</code> · Canvas <code>layoutText</code></li>
+        <li><span class="fix">⚙</span> TSX: 구간을 <code>&lt;span&gt;</code> 하나로 감싸 한 줄로 흐름</li>
+        <li><span class="fix">⚙</span> CSS: 글자색 투명도 · <code>text-transform</code> · <code>text-decoration</code> · 목록 들여쓰기 24px + 기호</li>
+        <li><span class="fix">⚙</span> SVG·PNG: 밑줄, 기호를 글과 분리</li>
+      </ul>
+    </div>
+    <div class="card comp">
+      <h3>컴포넌트 코드</h3>
+      <ul>
+        <li>연결된 컴포넌트 → 함수 컴포넌트, variant → 유니온 타입 prop, 텍스트 레이어 → 문자열 prop</li>
+        <li><span class="warn">⚠</span> 이번 예시는 연결 0개라 버튼이 <code>&lt;Button&gt;</code>이 아닌 일반 마크업으로 나옴</li>
+        <li><code>tokens.css</code> 글꼴 변수 5 (실제 값에서 생성)</li>
+      </ul>
+    </div>
+    <div></div><div class="arrow join" style="grid-column:2/4"></div>
+
+    <!-- 8. 결과 -->
+    <div class="stage"><i>8</i><b>결과</b>검증 값</div>
+    <div class="card shared">
+      <h3>산출물 zip: <code>Welcome.tsx</code> · <code>Welcome.css</code> · <code>tokens.css</code> · <code>fonts.css</code> · <code>export-manifest.json</code></h3>
+      <div class="metrics">
+        <div class="metric"><b>0건</b><span>가져오기 경고</span></div>
+        <div class="metric"><b>일치</b><span>저장 왕복</span></div>
+        <div class="metric"><b>0px</b><span>레이아웃 차이(30개)</span></div>
+        <div class="metric"><b>4.9%</b><span>원본 대비 픽셀 차이</span></div>
+        <div class="metric"><b>131/131</b><span>.fig 실파일 프레임</span></div>
+        <div class="metric"><b>311</b><span>단위 테스트 통과</span></div>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <span>남은 과제: 컴포넌트 연결 · 변수 → 토큰 · 링크를 &lt;a href&gt;로 · 외부 라이브러리 컴포넌트</span>
+    <span>Canvas Studio · figma-clone · 1/2</span>
+  </footer>
+</main>
+
+<main class="page">
+  <header>
+    <div>
+      <h1>동작 흐름 다이어그램</h1>
+      <p class="sub">공통 단계는 가로 띠, 데이터는 Design · Component 두 레인으로 나뉘어 흐른다 · 예시 값은 MUI Welcome 프레임</p>
+    </div>
+    <div class="legend">
+      <span><i class="sw" style="background:var(--design)"></i>Design</span>
+      <span><i class="sw" style="background:var(--comp)"></i>Component</span>
+      <span><i class="sw" style="background:#c9ccd5"></i>공통</span>
+      <span class="fix">⚙ 이번 수정</span>
+      <span class="warn">⚠ 한계</span>
+    </div>
+  </header>
+
+  <div class="diagram">
+    <svg viewBox="0 0 720 944" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Figma에서 Canvas Studio를 거쳐 React 코드까지의 흐름. 입력, 수집, 변환, 가져오기, 문서, 출력, 결과 순서이며 Design과 Component 레인으로 나뉜다.">
+      <defs>
+        <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7d8496"/></marker>
+        <marker id="arrow-s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7d8496"/></marker>
+        <marker id="arrow-c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7a3fc4"/></marker>
+      </defs>
+
+      <!-- 레인 배경: 공통 띠가 그 위를 가로지른다 -->
+      <rect class="lane-d" x="30" y="140" width="320" height="724" rx="8"/>
+      <rect class="lane-c" x="370" y="140" width="320" height="724" rx="8"/>
+      <rect class="head-d" x="30" y="140" width="320" height="24" rx="6"/>
+      <rect class="head-c" x="370" y="140" width="320" height="24" rx="6"/>
+      <text class="head-t" x="200" y="156.5">Design <tspan class="s">화면 도형·스타일</tspan></text>
+      <text class="head-t" x="540" y="156.5">Component <tspan class="s">재사용 단위</tspan></text>
+
+      <!-- ① 입력 -->
+      <rect class="n ns" x="45" y="12" width="290" height="44"/>
+      <text class="tt" x="190" y="30">.fig 로컬 복사본</text>
+      <text class="ts" x="190" y="46">readFigFile → 프레임 목록 → 선택</text>
+      <rect class="n ns" x="385" y="12" width="290" height="44"/>
+      <text class="tt" x="530" y="30">Figma 링크 + 개인 토큰</text>
+      <text class="ts" x="530" y="46">parseFigmaLink</text>
+      <path class="e" d="M530,56 V74"/>
+      <rect class="n ns" x="385" y="76" width="290" height="50"/>
+      <text class="tt tf" x="530" y="95">⚙ 노드 종류 확인 (depth=2)</text>
+      <text class="ts" x="530" y="112">페이지면 그 페이지의 프레임 목록에서 다시 선택</text>
+
+      <!-- .fig는 REST 수집을 건너뛰고 바로 kiwi 문서가 된다 -->
+      <path class="e" d="M45,34 H18 V390 H28"/>
+      <text class="el" transform="translate(13,215) rotate(-90)" text-anchor="middle">.fig는 수집 없이 바로 변환기로</text>
+
+      <!-- 갈라짐: REST 수집 -->
+      <path class="e" d="M530,126 V184"/>
+      <path class="e" d="M530,134 H190 V184"/>
+
+      <!-- ② 수집 + ③ 원본 데이터 -->
+      <rect class="n nd" x="45" y="186" width="290" height="44"/>
+      <text class="tt" x="190" y="204">프레임 트리 · 그림 받기</text>
+      <text class="ts" x="190" y="220">GET /nodes?geometry=paths · /images</text>
+      <path class="e" d="M190,230 V242"/>
+      <rect class="n nd" x="45" y="244" width="290" height="44"/>
+      <text class="tt" x="190" y="262">프레임 13 · 텍스트 12 · 벡터 4</text>
+      <text class="ts" x="190" y="278">Auto Layout · 채우기 · 텍스트 속성 · 그림 0</text>
+
+      <rect class="n nc" x="385" y="186" width="290" height="44"/>
+      <text class="tt" x="530" y="204">인스턴스가 쓰는 메인 받기</text>
+      <text class="ts" x="530" y="220">mainsToFetch · 최대 3단계 · 외부 라이브러리 제외</text>
+      <path class="e" d="M530,230 V242"/>
+      <rect class="n nc" x="385" y="244" width="290" height="44"/>
+      <text class="tt" x="530" y="262">&lt;Button&gt; 세트 · variant 2 · 인스턴스 6</text>
+      <text class="ts" x="530" y="278">텍스트 스타일 5 · 변수 18(값만) · 외부 아이콘 2 제외</text>
+
+      <!-- 합쳐짐: 형식 통일 -->
+      <path class="e" d="M190,288 V308"/>
+      <path class="e" d="M530,288 V308"/>
+      <rect class="n ns" x="30" y="310" width="660" height="46"/>
+      <text class="tt" x="360" y="329">restToFig — REST 응답을 .fig와 같은 kiwi 모양으로</text>
+      <text class="ts tf" x="360" y="346">⚙ textCase · textDecoration · lineTypes → textData.lines 옮김</text>
+      <path class="e" d="M360,356 V370"/>
+      <rect class="n ns" x="30" y="372" width="660" height="36"/>
+      <text class="tt" x="360" y="395">kiwi 문서 FigDocument → importFigNode</text>
+
+      <!-- 갈라짐: 가져오기 변환 -->
+      <path class="e" d="M360,408 V420 H190 V430"/>
+      <path class="e" d="M360,420 H530 V430"/>
+
+      <!-- ④ Design 변환 -->
+      <rect class="n nd" x="45" y="432" width="290" height="30"/>
+      <text class="tt tf" x="190" y="451">⚙ 루트 검사 · 크기 없음·페이지 거부</text>
+      <path class="e" d="M190,462 V470"/>
+      <rect class="n nd" x="45" y="472" width="290" height="30"/>
+      <text class="tt" x="190" y="491"><tspan class="tf">⚙</tspan> 좌표 변환 · -0 → 0</text>
+      <path class="e" d="M190,502 V510"/>
+      <rect class="n nd" x="45" y="512" width="290" height="30"/>
+      <text class="tt" x="190" y="531">Auto Layout · Grid · 제약</text>
+      <path class="e" d="M190,542 V550"/>
+      <rect class="n nd" x="45" y="552" width="290" height="30"/>
+      <text class="tt" x="190" y="571">채우기 · 선 · 효과 · 마스크</text>
+      <path class="e" d="M190,582 V590"/>
+      <rect class="n nd" x="45" y="592" width="290" height="30"/>
+      <text class="tt" x="190" y="611"><tspan class="tf">⚙</tspan> 텍스트 · 대소문자·밑줄·목록·색 투명도</text>
+
+      <!-- ④ Component 변환 -->
+      <rect class="n nc" x="385" y="432" width="290" height="40"/>
+      <text class="tt" x="530" y="449">인스턴스 펼치기 6</text>
+      <text class="ts" x="530" y="464">못 찾음 0 · <tspan style="fill:var(--comp)">펼친 도형은 Design 트리로 합류 ⇠</tspan></text>
+      <path class="e cross" d="M385,452 H360 V527 H337"/>
+      <path class="e" d="M530,472 V484"/>
+      <rect class="n nc" x="385" y="486" width="290" height="36"/>
+      <text class="tt" x="530" y="508">override 적용 · variant 속성 읽기</text>
+      <path class="e" d="M530,522 V534"/>
+      <rect class="n nw" x="385" y="536" width="290" height="36"/>
+      <text class="tt tw" x="530" y="558">⚠ 컴포넌트 연결 0 · 연결된 인스턴스 0</text>
+      <path class="e" d="M530,572 V584"/>
+      <rect class="n nw" x="385" y="586" width="290" height="36"/>
+      <text class="tt tw" x="530" y="608">⚠ 변수 → 토큰 0 · 스타일 이름 버림</text>
+
+      <!-- 합쳐짐: 문서 -->
+      <path class="e" d="M190,622 V648"/>
+      <path class="e" d="M530,622 V648"/>
+      <rect class="n ns" x="30" y="650" width="520" height="46"/>
+      <text class="tt" x="290" y="669">Canvas Studio 문서 DesignDocument v5</text>
+      <text class="ts" x="290" y="686">노드 35 · 가져오기 경고 0 · 공통 스타일 규칙 styleCss.ts</text>
+      <rect class="n ns" x="575" y="650" width="115" height="46"/>
+      <text class="tt" x="632.5" y="669">자동 저장</text>
+      <text class="ts" x="632.5" y="686">IndexedDB</text>
+      <path class="e bi" d="M552,673 H573"/>
+
+      <!-- 갈라짐: 출력 -->
+      <path class="e" d="M190,696 V720"/>
+      <path class="e" d="M530,696 V720"/>
+
+      <!-- ⑤ Design 출력 -->
+      <rect class="n nd" x="45" y="722" width="290" height="34"/>
+      <text class="tt" x="190" y="743">편집기 렌더 · DOM · Canvas <tspan class="tf">⚙</tspan></text>
+      <path class="e" d="M190,756 V764"/>
+      <rect class="n nd" x="45" y="766" width="290" height="44"/>
+      <text class="tt" x="190" y="784">React TSX + CSS</text>
+      <text class="ts tf" x="190" y="800">⚙ span 감싸기 · 색 투명도 · 대문자 · 밑줄 · 목록</text>
+      <path class="e" d="M190,810 V818"/>
+      <rect class="n nd" x="45" y="820" width="290" height="30"/>
+      <text class="tt" x="190" y="839">SVG · PNG <tspan class="tf">⚙ 밑줄 · 기호 분리</tspan></text>
+
+      <!-- ⑤ Component 출력 -->
+      <rect class="n nx" x="385" y="722" width="290" height="44"/>
+      <text class="tt" x="530" y="740">연결된 컴포넌트 → 함수 컴포넌트</text>
+      <text class="ts" x="530" y="756">variant → 유니온 prop · 텍스트 레이어 → prop</text>
+      <path class="e" d="M530,766 V774"/>
+      <rect class="n nw" x="385" y="776" width="290" height="34"/>
+      <text class="tt tw" x="530" y="797">⚠ 이번 예시: 연결 0 → 일반 마크업</text>
+      <path class="e" d="M530,810 V818"/>
+      <rect class="n nc" x="385" y="820" width="290" height="30"/>
+      <text class="tt" x="530" y="839">tokens.css 글꼴 변수 5</text>
+
+      <!-- 합쳐짐: 결과 -->
+      <path class="e" d="M190,850 V872"/>
+      <path class="e" d="M530,850 V872"/>
+      <rect class="n ns" x="30" y="874" width="660" height="60" style="stroke:var(--ink);stroke-width:1.6"/>
+      <text class="tt" x="360" y="897">산출물 zip — Welcome.tsx · Welcome.css · tokens.css · fonts.css · manifest</text>
+      <text class="ts" x="360" y="917" style="font-size:10.5px;fill:var(--ink)">경고 0 · 저장 왕복 일치 · 레이아웃 차이 0px · 원본 대비 픽셀 차이 4.9% · 테스트 311 통과</text>
+    </svg>
+  </div>
+
+  <footer>
+    <span>점선 보라 화살표: Component 레인에서 펼친 인스턴스가 Design 트리로 합류 · 빨간 점선 상자: 이번 예시에서 처리되지 않은 부분</span>
+    <span>2/2</span>
+  </footer>
+</main>
+</body>
+</html>
