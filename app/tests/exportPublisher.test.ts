@@ -573,6 +573,24 @@ describe('states and prototype links', () => {
 });
 
 describe('names and one-line text', () => {
+  it('names Korean-only screens by their romanized words so two exports do not share classes', () => {
+    const screen = (name: string): ReturnType<typeof exportTsx> => {
+      let doc: DesignDocument = { version: 5, name: 'Ko', components: {}, tokens: {}, pages: [{ id: PAGE, name: 'Page 1', children: [], objects: {} }] };
+      doc = add(doc, { id: 's', type: 'frame', name, parentId: null, x: 0, y: 0, width: 400, height: 300, fills: solid('#ffffff') });
+      doc = add(doc, { id: 't', type: 'text', name: 'Title', parentId: 's', x: 20, y: 20, width: 200, height: 30, fills: solid('#111111'), text: '안내', fontSize: 20 });
+      return exportTsx(doc, PAGE, 's');
+    };
+    const first = screen('시나리오1 / 단순 디자인 수정 / 원본 비교');
+    const second = screen('시나리오2 / 신규 컴포넌트 및 이벤트 / 독립 원본 비교');
+    expect(first.name).toBe('Sinario1DansunDijainSujeong');
+    expect(second.name).toBe('Sinario2SingyuKeomponeonteuMit');
+    expect(first.code).toContain('className={["sinario1-dansun-dijain-sujeong"');
+    compiles(first.code);
+    // 영어가 섞인 이름은 지금처럼 영어 부분만 쓴다. 한글도 영어도 없으면 Screen이다.
+    expect(screen('ENT001 / 수취인 등록').name).toBe('ENT001');
+    expect(screen('画面').name).toBe('Screen');
+  });
+
   function namesScreen(): DesignDocument {
     let doc: DesignDocument = { version: 5, name: 'Names', components: {}, tokens: {}, pages: [{ id: PAGE, name: 'Page 1', children: [], objects: {} }] };
     doc = add(doc, { id: 'screen', type: 'frame', name: 'Shop', parentId: null, x: 0, y: 0, width: 800, height: 600, fills: solid('#ffffff') });

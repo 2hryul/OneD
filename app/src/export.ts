@@ -10,6 +10,7 @@ import { nodesToSvg } from './svgExport';
 import { safeUrl } from './prototype';
 import { fontsCss } from './webFonts';
 import { glyphKey } from './glyphs';
+import { romanizeHangul } from './hangul';
 import { crc32 } from './zip';
 import { altText, boxElement, cleanName, controlState, fieldControl, fieldKind, firstText, hasRole, headingElement, headingLevels, inputElement, isIcon, selectBox, textElement, VISUALLY_HIDDEN, type ControlState, type Element, type FieldKind, type HeadingLevel } from './exportMarkup';
 
@@ -39,6 +40,17 @@ function identifier(name: string): string {
   return /^[A-Za-z]/.test(result) ? result : `Design${result}`;
 }
 
+
+/**
+ * 화면 컴포넌트 이름. 레이어 기본 이름(Frame 1707482846)이면 Screen이다.
+ * 영어 없이 한글뿐인 이름은 로마자로 옮긴 앞 네 단어를 쓴다. 모두 Screen이 되면 따로 내보낸 두 화면의 CSS 클래스가 겹친다.
+ */
+function screenName(root: DesignNode): string {
+  if (meaningfulName({ ...root, type: 'frame' })) return identifier(root.name);
+  const romanized = romanizeHangul(root.name);
+  if (romanized === root.name || !meaningfulName({ ...root, name: romanized, type: 'frame' })) return 'Screen';
+  return identifier(romanized.replace(/[^a-zA-Z0-9]+/g, ' ').trim().split(/\s+/).slice(0, 4).join(' '));
+}
 
 /** 디자인 도구가 붙인 기본 이름(Frame 12, Group, Rectangle 3, Auto layout 등). 클래스 이름으로 쓰면 뜻이 없다. */
 const GENERIC_LAYER = /^(frame|group|rectangle|rect|ellipse|vector|line|polygon|star|union|subtract|intersect|intersection|exclude|layer|text|auto-layout|container|div|instance|component|shape|image|img|bounding-box|mask|path|el)?(-copy)?(-\d+)*$/;
@@ -1471,8 +1483,7 @@ export function exportTsx(doc: DesignDocument, pageId: string, selectedId: strin
     const plan = ensurePlan(state, componentId);
     if (plan) return result(state, plan.name);
   }
-  // 화면 이름도 레이어 기본 이름(Frame 1707482846)이면 Screen으로 둔다.
-  const name = uniqueName(state, meaningfulName({ ...root, type: 'frame' }) ? identifier(root.name) : 'Screen');
+  const name = uniqueName(state, screenName(root));
   const owner: Owner = { name, uses: new Set(), images: new Set(), usesId: false };
   const hidden = hiddenIn(page, selectedId);
   const texts = walkPage(page, [selectedId]).filter((node) => node.type === 'text' && !hidden.has(node.id) && !(node.id !== selectedId && insideInstanceBelow(page, node, selectedId)));
