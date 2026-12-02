@@ -79,6 +79,28 @@ describe('flow inference for export', () => {
     expect(xyCut(sidebar.map((b) => ({ id: b.id, x: b.x, y: b.y, w: b.width, h: b.height })), new Map([['side', 2], ['logo', 0], ['hero', 1]]))).toMatchObject({ kind: 'stack' });
   });
 
+  it('keeps a transparent overlay that covers the screen on top instead of sinking it as a background', () => {
+    // 설명 화면: 화면(아래) 위에 그 화면을 감싸는 투명한 번호 표시 프레임(맨 위)이 있다.
+    const kids = [
+      node('title', 100, 20, 300, 40),
+      node('screen', 100, 100, 600, 400, { type: 'frame', children: [] }),
+      node('notes', 100, 100, 600, 500, { type: 'frame', fills: [], children: ['badge'] }),
+      node('badge', 120, 150, 28, 28, { parentId: 'notes' })
+    ];
+    const page = pageOf(kids.filter((kid) => kid.id !== 'badge'));
+    page.objects.badge = kids[3]!;
+    const boxes = [{ id: 'screen', x: 100, y: 100, w: 600, h: 400 }, { id: 'notes', x: 100, y: 100, w: 600, h: 500 }];
+    expect(xyCut(boxes, new Map([['screen', 0], ['notes', 1]]))).toMatchObject({ kind: 'flow', backgrounds: [], overlays: [{ id: 'notes' }] });
+    // 아래에 있는 감싸는 상자는 지금처럼 배경이다.
+    expect(xyCut(boxes, new Map([['notes', 0], ['screen', 1]]))).toMatchObject({ kind: 'flow', backgrounds: [{ id: 'notes' }], overlays: [] });
+    const { code, files } = exportTsx({ version: 5, name: 'Doc', components: {}, tokens: {}, pages: [page] }, 'p', 'root');
+    // 절대 위치 덮개가 화면보다 뒤에 와야 화면 위에 그려진다.
+    expect(code.indexOf('__notes"')).toBeGreaterThan(code.indexOf('__screen"'));
+    // 덮개는 클릭을 통과시켜 아래 화면의 입력·버튼을 막지 않는다.
+    const css = files.filter((file) => file.path.endsWith('.css')).map((file) => String(file.data)).join('\n');
+    expect(css).toMatch(/__notes \{[^}]*pointer-events: none;/);
+  });
+
   it('lets indented boxes shrink below the design width without overflowing', () => {
     const page = pageOf([node('title', 100, 80, 400, 40, { type: 'text', text: 'Title', fills: [{ type: 'solid', color: '#111111' }] }), node('photo', 100, 160, 600, 300, { fills: [{ type: 'image', assetId: 'a', fit: 'fill' }] })]);
     const doc = { version: 5, name: 'Doc', components: {}, tokens: {}, pages: [page] } as unknown as DesignDocument;

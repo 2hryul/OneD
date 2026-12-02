@@ -146,7 +146,7 @@ describe('tokens as CSS variables', () => {
 });
 
 /** Form 세트: variant Type으로 입력 종류를 나눈 디자인 시스템 필드(제목 + 입력 상자 + 도움말). */
-function fieldSet(variants: ReadonlyArray<readonly [string, string, string, number]> = [['txt', 'Type=txt, State=default', 'txt', 0], ['sel', 'Type=select, State=disabled', 'select', 400], ['area', 'Type=area, State=error', 'area', 800]]): DesignDocument {
+function fieldSet(variants: ReadonlyArray<readonly [string, string, string, number]> = [['txt', 'Type=txt, State=default', 'txt', 0], ['sel', 'Type=select, State=disabled', 'select', 400], ['area', 'Type=area, State=error', 'area', 800]], setName = 'Form'): DesignDocument {
   let doc: DesignDocument = { version: 5, name: 'Fields', components: {}, tokens: {}, pages: [{ id: PAGE, name: 'Page 1', children: [], objects: {} }] };
   const column: FlexLayout = { type: 'flex', direction: 'column', wrap: false, gap: 8, crossGap: 0, padding: [0, 0, 0, 0], justify: 'start', align: 'stretch' };
   const row: FlexLayout = { ...column, direction: 'row', padding: [12, 16, 12, 16], align: 'center' };
@@ -160,7 +160,7 @@ function fieldSet(variants: ReadonlyArray<readonly [string, string, string, numb
     doc = apply(doc, createComponent(doc, PAGE, id, `c-${id}`));
   };
   for (const [id, variant, box, x] of variants) field(id, variant, box, x);
-  return apply(doc, combineAsVariants(doc, PAGE, variants.map(([id]) => id), 'form-set', 'Form'));
+  return apply(doc, combineAsVariants(doc, PAGE, variants.map(([id]) => id), 'form-set', setName));
 }
 
 describe('form fields and controls', () => {
@@ -180,6 +180,19 @@ describe('form fields and controls', () => {
     // 고정 폭 상자는 좁은 화면에서 부모보다 넓어지지 않는다.
     expect(rule(css, 'form-type-txt-state-default__txt')).toMatch(/width: 280px;[\s\S]*max-width: 100%;/);
     compiles(code);
+  });
+
+  it('treats TextField and Select sets with only State variants as form fields by their set name', () => {
+    const text = exportTsx(fieldSet([['def', 'State=Default', 'Control', 0], ['err', 'State=Error', 'Control', 400]], 'TextField'), PAGE, 'form-set').code;
+    expect(text).toMatch(/<label className="[\w-]+" htmlFor=\{fieldId\}>/);
+    expect(text).toMatch(/<input aria-invalid=\{\(\(state \?\? "Default"\) === "Error"\) \|\| undefined\}[^>]* id=\{fieldId\} type="text"[^>]* placeholder=\{text \?\? "Enter"\} \/>/);
+    compiles(text);
+    const select = exportTsx(fieldSet([['def', 'State=Default', 'Control', 0], ['off', 'State=Disabled', 'Control', 400]], 'Select'), PAGE, 'form-set').code;
+    expect(select).toMatch(/<button [^>]*type="button" id=\{fieldId\} aria-haspopup="listbox"/);
+    compiles(select);
+    // 값의 종류만 뜻하는 세트 이름(검색 결과 카드 등)은 입력창으로 바꾸지 않는다.
+    const search = exportTsx(fieldSet([['def', 'State=Default', 'Control', 0], ['off', 'State=Disabled', 'Control', 400]], 'Search'), PAGE, 'form-set').code;
+    expect(search).not.toContain('<input');
   });
 
   it('wraps a radio with text in a label holding a visually hidden real input', () => {
@@ -263,8 +276,26 @@ describe('typography and CSS reuse', () => {
     expect(rule(css, 'landing-page__rich')).toContain('font: var(--font-roboto-16-700);');
     expect(rule(css, 'landing-page__twin')).toContain('font: var(--font-roboto-16-700);');
     expect(rule(css, 'landing-page__rich')).not.toContain('font-size');
-    expect(code).toMatch(/\{rich \?\? <>\{"Hello "\}<span className="landing-page__rich-run">\{"world"\}<\/span><\/>\}/);
+    // 텍스트 요소는 세로 flex라서 조각을 한 span으로 감싸야 한 줄로 이어진다.
+    expect(code).toMatch(/\{rich \?\? <span>\{"Hello "\}<span className="landing-page__rich-run">\{"world"\}<\/span><\/span>\}/);
     expect(rule(css, 'landing-page__rich-run')).toMatch(/font-weight: 400;\n {2}color: #ff0000;/);
+    compiles(code);
+  });
+
+  it('keeps text color opacity, case, underline and lists the way Figma draws them', () => {
+    let doc = sampleDocument();
+    doc = add(doc, { id: 'note', type: 'text', name: 'Note', parentId: 'frame-1', x: 130, y: 30, width: 300, height: 72, fills: [{ type: 'solid', color: '#000000', opacity: 0.6 }],
+      text: 'Plans:\nFree\nPro', fontSize: 16, lineHeight: 24, paragraphs: [{}, { list: 'bullet', indent: 1 }, { list: 'bullet', indent: 1 }] });
+    doc = add(doc, { id: 'cta', type: 'text', name: 'Cta', parentId: 'frame-1', x: 130, y: 110, width: 200, height: 26, fills: solid('#1976d2'),
+      text: 'Buy now', fontSize: 15, textCase: 'upper', spans: [{ start: 0, end: 7, textDecoration: 'underline' }] });
+    const { code, css } = exportTsx(doc, PAGE, 'frame-1');
+    expect(rule(css, 'landing-page__note')).toContain('color: #00000099;');
+    expect(rule(css, 'landing-page__cta')).toContain('text-transform: uppercase;');
+    expect(rule(css, 'landing-page__cta-run')).toContain('text-decoration: underline;');
+    // 목록 문단은 블록으로 나뉘고, 기호는 단계 칸 가운데, 글은 24px 들여서 시작한다.
+    expect(code).toContain('<span><span className="landing-page__note-para">{"Plans:"}</span><span className="landing-page__note-item"><span className="landing-page__note-marker" aria-hidden="true">{"•"}</span>{"Free"}</span>');
+    expect(rule(css, 'landing-page__note-item')).toContain('padding-left: 24px;');
+    expect(rule(css, 'landing-page__note-marker')).toMatch(/position: absolute;\n {2}left: 0;\n {2}width: 24px;/);
     compiles(code);
   });
 

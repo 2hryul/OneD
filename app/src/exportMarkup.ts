@@ -208,15 +208,29 @@ const FIELD_VALUES: Record<string, Omit<FieldKind, 'value'>> = {
   select: { control: 'select', type: '' }, dropdown: { control: 'select', type: '' }, combobox: { control: 'select', type: '' }
 };
 
-/** variant 값에서 필드 종류를 찾는다. Type·Kind 같은 속성 값이 위 표에 있으면 필드다. */
-export function fieldKind(variant: Record<string, string> | undefined): FieldKind | null {
+/**
+ * 세트 이름만으로 입력 상자라고 볼 수 있는 이름. 'Search'·'Date'·'Text'처럼 값의 종류만 뜻하는 이름은
+ * 검색 결과 카드·날짜 표시일 수도 있으므로 넣지 않는다.
+ */
+const FIELD_NAMES: Record<string, Omit<FieldKind, 'value'>> = {
+  textfield: FIELD_VALUES.text!, textinput: FIELD_VALUES.text!, input: FIELD_VALUES.text!, inputfield: FIELD_VALUES.text!, textbox: FIELD_VALUES.text!,
+  textarea: FIELD_VALUES.area!, select: FIELD_VALUES.select!, selectbox: FIELD_VALUES.select!, selectfield: FIELD_VALUES.select!, dropdown: FIELD_VALUES.select!, combobox: FIELD_VALUES.select!
+};
+
+/**
+ * 필드 종류를 찾는다. variant의 Type·Kind 같은 속성 값이 표에 있으면 그것을 쓰고,
+ * 없으면 컴포넌트 세트 이름(TextField, Select 등)으로 본다. 상태(State)만 variant로 둔 디자인 시스템이 많다.
+ */
+export function fieldKind(variant: Record<string, string> | undefined, setName?: string): FieldKind | null {
   for (const [key, raw] of Object.entries(variant ?? {})) {
     if (!/^(type|kind|input)$/i.test(key.trim())) continue;
     const value = raw.trim().toLowerCase();
     const kind = FIELD_VALUES[value.replace(/[\s_-]+/g, '')];
     if (kind) return { ...kind, value };
   }
-  return null;
+  const name = setName ? cleanName(setName).toLowerCase().replace(/[^a-z0-9]+/g, '') : '';
+  const named = FIELD_NAMES[name];
+  return named ? { ...named, value: name } : null;
 }
 
 /** variant 값에서 읽는 상태. 컨트롤 속성(disabled, readOnly, aria-invalid, defaultChecked)이 된다. */

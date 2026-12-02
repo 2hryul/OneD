@@ -3,7 +3,7 @@ import { IDENTITY, type DesignNode, type Matrix, type Page } from './model';
 import { HANDLES, boundsOf, cssMatrix, handlePoint, invert, multiply, worldCorners, worldMatrix, type Handle, type Rect } from './geometry';
 import type { Guide } from './snapping';
 import type { Measure } from './measure';
-import { adjustedImageFill, fontStack, pathPaint, paintsToBackground, strokeAndEffectCss, textCss, textRuns, type AssetResolver } from './styleCss';
+import { adjustedImageFill, fontStack, LIST_INDENT, paragraphRuns, pathPaint, paintsToBackground, strokeAndEffectCss, TEXT_DECORATION_LINE, TEXT_TRANSFORM, textCss, textRuns, type AssetResolver, type TextRun } from './styleCss';
 import { pathToD } from './path';
 import { hasMask, maskImageUrl, maskRuns } from './mask';
 import { glyphOutline } from './glyphs';
@@ -145,13 +145,26 @@ function TextContent({ node }: { node: DesignNode }): JSX.Element {
   if (outline) {
     return <svg className="text-outline" width="100%" height="100%" viewBox={`0 0 ${node.width} ${node.height}`} overflow="visible" aria-label={node.text}><path d={outline} fill={textCss(node).color as string} /></svg>;
   }
-  return (
-    <div className="text-content">
-      {textRuns(node).map((run, index) => run.span
-        ? <span key={index} style={{ fontSize: run.span.fontSize, fontWeight: run.span.fontWeight, fontFamily: run.span.fontFamily ? fontStack(run.span.fontFamily) : undefined, color: run.span.color }}>{run.text}</span>
-        : <span key={index}>{run.text}</span>)}
-    </div>
-  );
+  const runSpan = (run: TextRun, index: number): JSX.Element => run.span
+    ? <span key={index} style={{ fontSize: run.span.fontSize, fontWeight: run.span.fontWeight, fontFamily: run.span.fontFamily ? fontStack(run.span.fontFamily) : undefined, color: run.span.color, textTransform: run.span.textCase ? TEXT_TRANSFORM[run.span.textCase] as CSSProperties['textTransform'] : undefined, textDecoration: run.span.textDecoration ? TEXT_DECORATION_LINE[run.span.textDecoration] : undefined }}>{run.text}</span>
+    : <span key={index}>{run.text}</span>;
+  // 목록이 있으면 문단마다 블록으로 두고 기호를 단계 칸 가운데에 그린다(내보낸 코드와 같은 규칙).
+  if (node.paragraphs?.some((paragraph) => paragraph.list)) {
+    return (
+      <div className="text-content">
+        {paragraphRuns(node).map(({ paragraph, marker, runs }, index) => {
+          const indent = marker ? Math.max(1, paragraph.indent ?? 1) : 0;
+          return (
+            <div key={index} style={{ position: 'relative', paddingLeft: indent * LIST_INDENT }}>
+              {marker ? <span aria-hidden="true" style={{ position: 'absolute', left: (indent - 1) * LIST_INDENT, width: LIST_INDENT, textAlign: 'center', textDecoration: 'none' }}>{marker}</span> : null}
+              {runs.length ? runs.map(runSpan) : '​'}
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
+  return <div className="text-content">{textRuns(node).map(runSpan)}</div>;
 }
 
 /** Canvas 렌더러에서 텍스트를 고칠 때 그 자리에 놓는 DOM 편집기. 캔버스는 이 도형을 그리지 않는다. */

@@ -1,8 +1,8 @@
-import { primaryColor, type DesignNode, type Page, type Paint, type Stroke } from './model';
+import { type DesignNode, type Page, type Paint, type Stroke } from './model';
 import { worldMatrix } from './geometry';
 import { pathToD } from './path';
-import { imageFilterCss, withAlpha } from './styleCss';
-import { exportBox, layoutText, placeLines } from './canvasRenderer';
+import { imageFilterCss, TEXT_DECORATION_LINE, textColor, withAlpha } from './styleCss';
+import { exportBox, layoutText, placeLines, type TextPiece } from './canvasRenderer';
 import { maskPaths, maskRuns, maskShapes } from './mask';
 import { glyphOutline } from './glyphs';
 
@@ -153,11 +153,14 @@ function emitImportedVector(node: DesignNode): string {
   return (node.vectorPaths ?? []).map((item) => `<path d="${escapeXml(item.d)}" transform="${matrixOf(node)} ${scale}" fill="${escapeXml(item.fill || 'none')}"${item.fillRule ? ' fill-rule="evenodd"' : ''}${item.stroke ? ` stroke="${escapeXml(item.stroke)}" stroke-width="${num(item.strokeWidth ?? 1)}" vector-effect="non-scaling-stroke"` : ''}/>`).join('');
 }
 
-function runsOf(pieces: ReadonlyArray<{ text: string; font: string; color: string; x: number }>): Array<{ text: string; font: string; color: string; x: number }> {
-  const runs: Array<{ text: string; font: string; color: string; x: number }> = [];
+type SvgPiece = Pick<TextPiece, 'text' | 'font' | 'color' | 'x' | 'decoration' | 'marker'>;
+
+function runsOf(pieces: readonly SvgPiece[]): SvgPiece[] {
+  const runs: SvgPiece[] = [];
   for (const piece of pieces) {
     const last = runs[runs.length - 1];
-    if (last && last.font === piece.font && last.color === piece.color) last.text += piece.text;
+    // 목록 기호는 글과 떨어진 자리에 있어 합치면 글이 기호 위치로 당겨진다.
+    if (last && !last.marker && !piece.marker && last.font === piece.font && last.color === piece.color && last.decoration === piece.decoration) last.text += piece.text;
     else runs.push({ ...piece });
   }
   return runs;
@@ -167,11 +170,11 @@ function runsOf(pieces: ReadonlyArray<{ text: string; font: string; color: strin
 function emitText(writer: SvgWriter, node: DesignNode): string {
   // 글꼴이 없으면 글리프 윤곽 경로로 낸다. SVG를 여는 쪽에도 글꼴이 없을 가능성이 크고, 윤곽이면 어디서나 같은 모양이다.
   const outline = glyphOutline(node);
-  if (outline) return `<g transform="${matrixOf(node)}"><path d="${escapeXml(outline)}" fill="${escapeXml(primaryColor(node, '#17223a'))}"/></g>`;
+  if (outline) return `<g transform="${matrixOf(node)}"><path d="${escapeXml(outline)}" fill="${escapeXml(textColor(node))}"/></g>`;
   const placed = placeLines(node, layoutText(writer.options.measure, node));
   const spacing = node.letterSpacing ? ` letter-spacing="${num(node.letterSpacing)}"` : '';
   // 한 줄에서 글꼴·색이 같은 조각(공백 포함)은 text 하나로 합친다. 줄 끝 공백은 뺀다.
   const pieces = placed.flatMap(({ line, x, baseline }) => runsOf(line.pieces).filter((run) => run.text.trim()).map((run) =>
-    `<text x="${num(x + run.x)}" y="${num(baseline)}" style="font:${escapeXml(run.font)}" fill="${escapeXml(run.color)}"${spacing} xml:space="preserve">${escapeXml(run.text.trimEnd())}</text>`));
+    `<text x="${num(x + run.x)}" y="${num(baseline)}" style="font:${escapeXml(run.font)}" fill="${escapeXml(run.color)}"${spacing}${run.decoration ? ` text-decoration="${TEXT_DECORATION_LINE[run.decoration]}"` : ''} xml:space="preserve">${escapeXml(run.text.trimEnd())}</text>`));
   return pieces.length ? `<g transform="${matrixOf(node)}">${pieces.join('')}</g>` : '';
 }

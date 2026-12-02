@@ -11,13 +11,17 @@ export interface FlowMargin { axis: FlexDirection; main: number; cross: number }
  * 내보내기용 흐름 배치 결과. page는 원본을 바꾸지 않은 사본이다. inferred는 레이아웃을 새로 붙인 컨테이너, wrappers는 새로 만든 묶음 프레임이다.
  * zIndex는 흐름에서 뺀 절대 위치 자식이 있는 컨테이너 안 원래 도형들의 원래 쌓임 순서다(묶음에는 없다).
  * gutters는 좁은 화면에서 좌우 16px 여백을 줄 컨테이너다(디자인에서 가로 들여쓰기가 있던 원래 프레임).
+ * overlays는 흐름 위에 덮은 상자다(번호 표시 프레임 등). 아래 입력·버튼을 가리지 않게 내보내기가 클릭을 통과시킨다.
  */
-export interface FlowPlan { page: Page; margins: Map<string, FlowMargin>; inferred: Set<string>; wrappers: Set<string>; zIndex: Map<string, number>; gutters: Set<string> }
+export interface FlowPlan { page: Page; margins: Map<string, FlowMargin>; inferred: Set<string>; wrappers: Set<string>; zIndex: Map<string, number>; gutters: Set<string>; overlays: Set<string> }
 
 interface Box { id: string; x: number; y: number; w: number; h: number }
 
-/** XY-cut 결과. flow는 한 축으로 나눈 묶음, stack은 더 나눌 수 없는 겹침, backgrounds는 나머지를 모두 감싸 배경으로 깔리는 상자다. */
-type Cut = { kind: 'leaf'; box: Box } | { kind: 'flow'; axis: FlexDirection; parts: Cut[]; backgrounds: Box[] } | { kind: 'stack'; boxes: Box[] };
+/**
+ * XY-cut 결과. flow는 한 축으로 나눈 묶음, stack은 더 나눌 수 없는 겹침이다.
+ * backgrounds는 흐름 아래에 깔리는 상자, overlays는 나머지를 모두 감싸면서 쌓임 순서가 맨 위인 덮개(번호 표시 같은 투명 프레임)다.
+ */
+type Cut = { kind: 'leaf'; box: Box } | { kind: 'flow'; axis: FlexDirection; parts: Cut[]; backgrounds: Box[]; overlays: Box[] } | { kind: 'stack'; boxes: Box[] };
 
 const EPS = 1;
 const CENTER_EPS = 1.5;
@@ -27,13 +31,13 @@ const boundsOf = (boxes: readonly Box[]): Box => {
   const y = Math.min(...boxes.map((b) => b.y));
   return { id: '', x, y, w: Math.max(...boxes.map((b) => b.x + b.w)) - x, h: Math.max(...boxes.map((b) => b.y + b.h)) - y };
 };
-const boxesOf = (cut: Cut): Box[] => (cut.kind === 'leaf' ? [cut.box] : cut.kind === 'stack' ? cut.boxes : [...cut.backgrounds, ...cut.parts.flatMap(boxesOf)]);
+const boxesOf = (cut: Cut): Box[] => (cut.kind === 'leaf' ? [cut.box] : cut.kind === 'stack' ? cut.boxes : [...cut.backgrounds, ...cut.parts.flatMap(boxesOf), ...cut.overlays]);
 const contains = (outer: Box, inner: Box): boolean => inner.x >= outer.x - EPS && inner.y >= outer.y - EPS && inner.x + inner.w <= outer.x + outer.w + EPS && inner.y + inner.h <= outer.y + outer.h + EPS;
 
 /**
  * 빈 틈으로 나눈다. 세로(위아래로 쌓기)를 먼저, 안 되면 가로로 나눈다. 겹치면 가장 큰 상자를 배경으로 빼고 다시 시도한다.
  * 가장 큰 상자가 나머지를 다 감싸거나, 감싸지 않아도 원래 쌓임 순서(order)에서 가장 아래면 배경이다(옆으로 삐져나온 사이드바 등).
- * 위에 있는 상자는 덮개일 수 있어 배경으로 내리지 않는다.
+ * 다 감싸지만 쌓임 순서가 맨 위인 상자는 덮개로 흐름 뒤(위)에 둔다. 배경으로 내리면 그 안의 번호 표시 등이 흐름 요소에 가려진다.
  */
 export function xyCut(boxes: readonly Box[], order?: ReadonlyMap<string, number>): Cut {
   if (boxes.length === 1) return { kind: 'leaf', box: boxes[0]! };
@@ -46,15 +50,17 @@ export function xyCut(boxes: readonly Box[], order?: ReadonlyMap<string, number>
       else groups[groups.length - 1]!.push(box);
       end = Math.max(end, box[key] + box[size]);
     }
-    if (groups.length > 1) return { kind: 'flow', axis, parts: groups.map((group) => xyCut(group, order)), backgrounds: [] };
+    if (groups.length > 1) return { kind: 'flow', axis, parts: groups.map((group) => xyCut(group, order)), backgrounds: [], overlays: [] };
   }
   const biggest = boxes.reduce((a, b) => (a.w * a.h >= b.w * b.h ? a : b));
   const rest = boxes.filter((box) => box !== biggest);
-  const lowest = order !== undefined && rest.every((box) => (order.get(box.id) ?? 0) > (order.get(biggest.id) ?? 0));
+  const rank = (box: Box): number => order?.get(box.id) ?? 0;
+  const lowest = order !== undefined && rest.every((box) => rank(box) > rank(biggest));
+  const topmost = order !== undefined && rest.every((box) => rank(box) < rank(biggest));
   if (rest.every((box) => contains(biggest, box)) || lowest) {
     const inner = xyCut(rest, order);
-    if (inner.kind === 'flow') return { ...inner, backgrounds: [biggest, ...inner.backgrounds] };
-    return { kind: 'flow', axis: 'column', parts: [inner], backgrounds: [biggest] };
+    const flow: Extract<Cut, { kind: 'flow' }> = inner.kind === 'flow' ? inner : { kind: 'flow', axis: 'column', parts: [inner], backgrounds: [], overlays: [] };
+    return topmost ? { ...flow, overlays: [...flow.overlays, biggest] } : { ...flow, backgrounds: [biggest, ...flow.backgrounds] };
   }
   return { kind: 'stack', boxes: [...boxes] };
 }
@@ -85,7 +91,7 @@ const straight = (node: DesignNode): boolean => Math.abs(node.transform[1]) < 1e
  */
 export function inferFlow(page: Page, rootId: string, hidden: ReadonlySet<string>, skip: (node: DesignNode) => boolean = () => false): FlowPlan {
   const objects: Record<string, DesignNode> = { ...page.objects };
-  const plan: FlowPlan = { page: { ...page, objects }, margins: new Map(), inferred: new Set(), wrappers: new Set(), zIndex: new Map(), gutters: new Set() };
+  const plan: FlowPlan = { page: { ...page, objects }, margins: new Map(), inferred: new Set(), wrappers: new Set(), zIndex: new Map(), gutters: new Set(), overlays: new Set() };
   let serial = 0;
 
   const visit = (id: string): void => {
@@ -131,20 +137,22 @@ export function inferFlow(page: Page, rootId: string, hidden: ReadonlySet<string
   const apply = (container: DesignNode, cut: Cut, frame: Box): void => {
     if (cut.kind === 'stack') return;
     const hiddenKids = (container.children ?? []).filter((child) => hidden.has(child));
-    const flow: Extract<Cut, { kind: 'flow' }> = cut.kind === 'leaf' ? { kind: 'flow', axis: 'column', parts: [cut], backgrounds: [] } : cut;
-    const backgrounds: string[] = [];
-    for (const background of flow.backgrounds) {
-      const kid = objects[background.id] = { ...objects[background.id]!, parentId: container.id };
+    const flow: Extract<Cut, { kind: 'flow' }> = cut.kind === 'leaf' ? { kind: 'flow', axis: 'column', parts: [cut], backgrounds: [], overlays: [] } : cut;
+    // 배경·덮개는 흐름에서 빠진 절대 위치 상자다. 컨테이너를 꽉 채운 것은 크기가 바뀌어도 따라가게 한다.
+    const pin = (box: Box): string => {
+      const kid = objects[box.id] = { ...objects[box.id]!, parentId: container.id };
       kid.item = { ...kid.item, absolute: true };
-      // 컨테이너를 꽉 채운 배경은 크기가 바뀌어도 따라가게 한다.
-      if (Math.abs(background.x - frame.x) <= EPS && Math.abs(background.w - frame.w) <= EPS && Math.abs(background.y - frame.y) <= EPS && Math.abs(background.h - frame.h) <= EPS) kid.constraints = { h: 'left-right', v: 'top-bottom' };
-      backgrounds.push(kid.id);
-    }
+      if (Math.abs(box.x - frame.x) <= EPS && Math.abs(box.w - frame.w) <= EPS && Math.abs(box.y - frame.y) <= EPS && Math.abs(box.h - frame.h) <= EPS) kid.constraints = { h: 'left-right', v: 'top-bottom' };
+      return kid.id;
+    };
+    const backgrounds = flow.backgrounds.map(pin);
+    const overlays = flow.overlays.map(pin);
+    for (const id of overlays) plan.overlays.add(id);
     const partIds = flow.parts.map((part) => (part.kind === 'leaf' ? part.box.id : wrap(container, part)));
     for (const id of partIds) objects[id] = { ...objects[id]!, parentId: container.id };
     setLayout(container, flow.axis, flow.parts, partIds, frame, backgrounds.length > 0);
-    // 배경을 먼저 두어 아래에 깔리게 한다(흐름 요소도 position: relative라 문서 순서대로 쌓인다).
-    container.children = [...backgrounds, ...partIds, ...hiddenKids];
+    // 흐름 요소도 position: relative라 문서 순서대로 쌓인다. 배경을 먼저 두어 아래에, 덮개를 끝에 두어 위에 그린다.
+    container.children = [...backgrounds, ...partIds, ...overlays, ...hiddenKids];
   };
 
   /** 여러 도형으로 된 묶음을 새 프레임으로 감싼다. 겹쳐서 나눌 수 없는 묶음은 안에서 절대 위치를 유지한다. */
@@ -161,7 +169,7 @@ export function inferFlow(page: Page, rootId: string, hidden: ReadonlySet<string
     plan.wrappers.add(id);
     for (const box of boxes) objects[box.id] = { ...objects[box.id]!, parentId: id };
     const local = (box: Box): Box => ({ ...box, x: box.x - bounds.x, y: box.y - bounds.y });
-    const relocate = (cut: Cut): Cut => cut.kind === 'leaf' ? { kind: 'leaf', box: local(cut.box) } : cut.kind === 'stack' ? { kind: 'stack', boxes: cut.boxes.map(local) } : { ...cut, parts: cut.parts.map(relocate), backgrounds: cut.backgrounds.map(local) };
+    const relocate = (cut: Cut): Cut => cut.kind === 'leaf' ? { kind: 'leaf', box: local(cut.box) } : cut.kind === 'stack' ? { kind: 'stack', boxes: cut.boxes.map(local) } : { ...cut, parts: cut.parts.map(relocate), backgrounds: cut.backgrounds.map(local), overlays: cut.overlays.map(local) };
     if (part.kind === 'stack') {
       // 겹침 묶음: 원래 쌓임 순서를 지키고 안에서는 좌표 그대로 둔다.
       const order = (parent.children ?? []);

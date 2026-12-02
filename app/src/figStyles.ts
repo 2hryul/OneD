@@ -1,7 +1,12 @@
 import { resolveGradientGeometry, type FigColor, type FigDocument, type FigNode, type FigPaint } from 'openfig-core';
 import { figGlyphPath, glyphKey } from './glyphs.ts';
 import { sniffImageMime, type AssetRecord } from './assets.ts';
-import type { Effect, GradientStop, ImageAdjust, ImageFit, Paint, Stroke, TextAlign, TextSpan, VerticalAlign } from './model.ts';
+import type { Effect, GradientStop, ImageAdjust, ImageFit, Paint, Stroke, TextAlign, TextCase, TextDecoration, TextParagraph, TextSpan, VerticalAlign } from './model.ts';
+
+/** #rrggbb에 투명도를 붙인다. styleCss.withAlpha와 같은 규칙이지만, node 스크립트가 이 파일을 바로 읽도록 확장자 없는 모듈을 가져오지 않는다. */
+function withAlpha(color: string, alpha: number): string {
+  return alpha >= 1 || !/^#[0-9a-f]{6}$/i.test(color) ? color : `${color}${Math.round(Math.max(0, alpha) * 255).toString(16).padStart(2, '0')}`;
+}
 
 /** 가져오기에서 변환하지 못했거나 근사한 항목. 노드·속성·원인을 남겨 다음 작업의 근거로 쓴다(SPEC S3-04). */
 export interface ImportIssue { nodeId: string; name: string; kind: string; detail: string }
@@ -215,8 +220,30 @@ export function figTextStyle(sink: StyleSink, node: FigNode, nodeId: string): Re
     ...(node.textAlignVertical && VERTICAL_ALIGN[node.textAlignVertical as string] !== 'top' ? { verticalAlign: VERTICAL_ALIGN[node.textAlignVertical as string] } : {}),
     ...(lineHeight !== undefined ? { lineHeight } : {}),
     ...(letterSpacing !== undefined ? { letterSpacing } : {}),
+    ...textLook(node as Record<string, unknown>),
+    ...figParagraphs(node),
     ...(spans.length ? { spans } : {})
   };
+}
+
+const TEXT_CASE: Record<string, TextCase> = { UPPER: 'upper', LOWER: 'lower', TITLE: 'title' };
+const TEXT_DECORATION: Record<string, TextDecoration> = { UNDERLINE: 'underline', STRIKETHROUGH: 'strikethrough' };
+
+/** 대소문자 변환과 밑줄·취소선. 도형과 구간이 같은 필드 이름(textCase·textDecoration)을 쓴다. ORIGINAL·NONE은 두지 않는다. */
+function textLook(source: Record<string, unknown>): { textCase?: TextCase; textDecoration?: TextDecoration } {
+  const textCase = TEXT_CASE[source.textCase as string];
+  const textDecoration = TEXT_DECORATION[source.textDecoration as string];
+  return { ...(textCase ? { textCase } : {}), ...(textDecoration ? { textDecoration } : {}) };
+}
+
+/** 문단별 목록. Figma는 textData.lines에 \n으로 나뉜 문단마다 한 항목을 둔다. 목록 문단이 없으면 아무것도 두지 않는다. */
+function figParagraphs(node: FigNode): { paragraphs?: TextParagraph[] } {
+  const lines = ((node.textData ?? {}) as { lines?: Array<{ lineType?: string; indentationLevel?: number }> }).lines ?? [];
+  const paragraphs = lines.map((line): TextParagraph => {
+    const list = line.lineType === 'UNORDERED_LIST' ? 'bullet' : line.lineType === 'ORDERED_LIST' ? 'number' : undefined;
+    return list ? { list, indent: Math.max(1, line.indentationLevel ?? 1) } : {};
+  });
+  return paragraphs.some((paragraph) => paragraph.list) ? { paragraphs } : {};
 }
 
 function figSpans(sink: StyleSink, node: FigNode, nodeId: string): TextSpan[] {
@@ -239,12 +266,13 @@ function figSpans(sink: StyleSink, node: FigNode, nodeId: string): TextSpan[] {
 
 function spanStyle(style: Record<string, any>, sink: StyleSink, node: FigNode, nodeId: string): Omit<TextSpan, 'start' | 'end'> {
   const color = style.fillPaints ? figPaints(sink, node, nodeId, style.fillPaints).find((paint) => paint.type === 'solid') : undefined;
-  if (style.textDecoration) issue(sink, node, nodeId, 'text-approximated', `구간 꾸밈 ${style.textDecoration} 무시`);
   return {
     ...(style.fontSize ? { fontSize: style.fontSize } : {}),
     ...(style.fontName?.style ? { fontWeight: fontWeight(style.fontName.style) } : {}),
     ...(style.fontName?.family ? { fontFamily: style.fontName.family } : {}),
-    ...(color && color.type === 'solid' ? { color: color.color } : {})
+    // 구간 색도 채우기 투명도를 색에 넣는다. 구간에는 따로 투명도 칸이 없다.
+    ...(color && color.type === 'solid' ? { color: withAlpha(color.color, color.opacity ?? 1) } : {}),
+    ...textLook(style)
   };
 }
 

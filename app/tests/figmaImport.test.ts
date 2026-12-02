@@ -6,6 +6,8 @@ import { parseDocument, walkPage, type DesignDocument, type DesignNode, type Pai
 import { adjustedImageFill, imageFilterCss, strokeAndEffectCss } from '../src/styleCss';
 import { exportTsx } from '../src/export';
 import { nodesToSvg } from '../src/svgExport';
+import { applyChanges, updateShape } from '../src/changes';
+import { normalizeAfterEdit } from '../src/normalize';
 
 const figNode = (localID: number, type: string, name: string, x: number, y: number, width: number, height: number): FigNode => ({
   guid: { sessionID: 1, localID }, type, name, size: { x: width, y: height },
@@ -41,6 +43,43 @@ describe('Figma import', () => {
     expect(imported.report.expandedInstances).toBe(1);
     expect(imported.report.appliedOverrides).toBe(1);
     expect(imported.report.unappliedOverrides).toBe(0);
+  });
+
+  it('reads text case, underline, lists and span color opacity', () => {
+    const root = figNode(1, 'FRAME', 'Screen', 0, 0, 320, 240);
+    const text = { ...figNode(2, 'TEXT', 'Body', 0, 0, 300, 72), fontSize: 16, textCase: 'UPPER', textDecoration: 'NONE',
+      textData: { characters: 'Intro\nOne\nTwo', characterStyleIDs: [0, 0, 1], styleOverrideTable: [{ styleID: 1, textDecoration: 'UNDERLINE', textCase: 'ORIGINAL', fillPaints: [{ type: 'SOLID', color: { r: 0, g: 0, b: 0, a: 1 }, opacity: 0.6 }] }],
+        lines: [{ lineType: 'PLAIN', indentationLevel: 0 }, { lineType: 'UNORDERED_LIST', indentationLevel: 1 }, { lineType: 'ORDERED_LIST', indentationLevel: 2 }] } };
+    const fig = { nodes: [root, text], nodeMap: new Map([['1:1', root], ['1:2', text]]), childrenMap: new Map([['1:1', [text]]]) } as unknown as FigDocument;
+    const { document } = importFigNode(fig, '1:1');
+    const body = walkPage(document.pages[0]!)[1]!;
+    expect(body).toMatchObject({ textCase: 'upper', paragraphs: [{}, { list: 'bullet', indent: 1 }, { list: 'number', indent: 2 }] });
+    expect(body.textDecoration).toBeUndefined();
+    expect(body.spans).toEqual([{ start: 2, end: 3, color: '#00000099', textDecoration: 'underline' }]);
+    expect(parseDocument(JSON.stringify(document))).toEqual(document);
+  });
+
+  it('imports a group whose only child is hidden (Figma stores its size as NaN) so the saved copy reopens', () => {
+    const root = figNode(1, 'FRAME', 'Screen', 0, 0, 320, 240);
+    const group = { ...figNode(2, 'FRAME', 'Content', 10, 20, NaN, NaN), resizeToFit: true };
+    const label = { ...figNode(3, 'TEXT', 'Label', 10, 20, 76, 19), visible: false, textData: { characters: 'Hint' } };
+    const fig = { nodes: [root, group, label], nodeMap: new Map([['1:1', root], ['1:2', group], ['1:3', label]]), childrenMap: new Map([['1:1', [group]], ['1:2', [label]]]) } as unknown as FigDocument;
+    const { document } = importFigNode(fig, '1:1');
+    const imported = document.pages[0]!.objects['1:1/1:2']!;
+    expect(imported.type).toBe('group');
+    expect([imported.width, imported.height].every(Number.isFinite)).toBe(true);
+    expect(parseDocument(JSON.stringify(document))).toEqual(document);
+    // 편집기에서 숨긴 자식을 보이게 하면(앱의 편집 보정 경로) 그룹 상자가 자식에 맞춰 돌아온다.
+    const show = updateShape(document, document.pages[0]!.id, '1:1/1:2/1:3', { hidden: false });
+    const shown = applyChanges(document, normalizeAfterEdit(document, show).redo);
+    // 자식 위치는 부모 기준이라 그룹(10,20) 안의 자식(10,20)은 (20,40)에 있다.
+    expect(shown.pages[0]!.objects['1:1/1:2']).toMatchObject({ x: 20, y: 40, width: 76, height: 19 });
+  });
+
+  it('refuses an empty group as the root instead of importing a NaN-sized frame', () => {
+    const group = { ...figNode(1, 'FRAME', 'Empty', 0, 0, NaN, NaN), resizeToFit: true };
+    const fig = { nodes: [group], nodeMap: new Map([['1:1', group]]), childrenMap: new Map() } as unknown as FigDocument;
+    expect(() => importFigNode(fig, '1:1')).toThrow(/프레임을 선택하세요/);
   });
 
   it('rounds tiny negative offsets to 0, not -0, so the saved copy equals the import', () => {

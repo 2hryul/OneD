@@ -59,8 +59,16 @@ export type LayerRole = (typeof LAYER_ROLES)[number];
 export type TextAlign = 'left' | 'center' | 'right' | 'justify';
 export type VerticalAlign = 'top' | 'middle' | 'bottom';
 
+export const TEXT_CASES = ['upper', 'lower', 'title'] as const;
+/** 대소문자 변환. 글자 자체는 원문 그대로 두고 그릴 때만 바꾼다(Figma textCase, CSS text-transform). */
+export type TextCase = (typeof TEXT_CASES)[number];
+export const TEXT_DECORATIONS = ['underline', 'strikethrough'] as const;
+export type TextDecoration = (typeof TEXT_DECORATIONS)[number];
+/** 문단(\n으로 나뉜 줄) 하나의 목록 모양. indent는 목록 단계(1부터). 목록이 아닌 문단은 빈 객체다. */
+export interface TextParagraph { list?: 'bullet' | 'number'; indent?: number }
+
 /** 텍스트 일부 구간의 스타일. start 이상 end 미만 글자에 적용하고, 지정하지 않은 값은 도형 값을 따른다. */
-export interface TextSpan { start: number; end: number; fontSize?: number; fontWeight?: number; fontFamily?: string; color?: string }
+export interface TextSpan { start: number; end: number; fontSize?: number; fontWeight?: number; fontFamily?: string; color?: string; textCase?: TextCase; textDecoration?: TextDecoration }
 
 export interface DesignNode {
   id: string;
@@ -88,6 +96,10 @@ export interface DesignNode {
   lineHeight?: number;
   /** 자간(px). */
   letterSpacing?: number;
+  textCase?: TextCase;
+  textDecoration?: TextDecoration;
+  /** 문단별 목록 모양. 목록 문단이 하나도 없으면 두지 않는다. 길이가 문단 수보다 짧으면 나머지는 목록이 아니다. */
+  paragraphs?: TextParagraph[];
   spans?: TextSpan[];
   opacity?: number;
   radius?: number;
@@ -204,7 +216,7 @@ export const SYNC_GROUPS = {
   visibility: ['hidden'],
   modifiable: ['locked'],
   'text-font': ['fontSize', 'fontFamily', 'fontWeight'],
-  'text-display': ['letterSpacing', 'lineHeight', 'textAlign', 'verticalAlign'],
+  'text-display': ['letterSpacing', 'lineHeight', 'textAlign', 'verticalAlign', 'textCase', 'textDecoration', 'paragraphs'],
   stroke: ['strokes'],
   radius: ['radius'],
   'layer-effects': ['opacity'],
@@ -468,6 +480,8 @@ function checkNodeFields(node: unknown, version: 1 | 2 | 3 | 4 | 5): asserts nod
   if (!optional(node.textAlign, (value) => ['left', 'center', 'right', 'justify'].includes(value as string)) ||
     !optional(node.verticalAlign, (value) => ['top', 'middle', 'bottom'].includes(value as string)) ||
     !optional(node.lineHeight, isFiniteNumber) || !optional(node.letterSpacing, isFiniteNumber)) throw new Error('Invalid text');
+  if (!optional(node.textCase, isTextCase) || !optional(node.textDecoration, isTextDecoration) ||
+    !optional(node.paragraphs, (value) => isArrayOf(value, isParagraph))) throw new Error('Invalid text');
   if (version === 5 && !isComponentFields(node)) throw new Error('Invalid component fields');
   if (!optional(node.path, (value) => isArrayOf(value, isSubPath)) || !optional(node.boolOp, (value) => ['union', 'subtract', 'intersect', 'exclude'].includes(value as string))) throw new Error('Invalid path');
   if (!optional(node.interactions, (value) => isArrayOf(value, isInteraction)) || !optional(node.fixedScroll, isBoolean)) throw new Error('Invalid interaction');
@@ -531,7 +545,16 @@ function isEffect(value: unknown): boolean {
 
 function isSpan(value: unknown): boolean {
   return isRecord(value) && isFiniteNumber(value.start) && isFiniteNumber(value.end) && optional(value.fontSize, isFiniteNumber) &&
-    optional(value.fontWeight, isFiniteNumber) && optional(value.fontFamily, (item) => typeof item === 'string') && optional(value.color, (item) => typeof item === 'string');
+    optional(value.fontWeight, isFiniteNumber) && optional(value.fontFamily, (item) => typeof item === 'string') && optional(value.color, (item) => typeof item === 'string') &&
+    optional(value.textCase, isTextCase) && optional(value.textDecoration, isTextDecoration);
+}
+
+const isTextCase = (value: unknown): boolean => (TEXT_CASES as readonly unknown[]).includes(value);
+const isTextDecoration = (value: unknown): boolean => (TEXT_DECORATIONS as readonly unknown[]).includes(value);
+
+function isParagraph(value: unknown): boolean {
+  return isRecord(value) && optional(value.list, (item) => item === 'bullet' || item === 'number') &&
+    optional(value.indent, (item) => isFiniteNumber(item) && item >= 0);
 }
 
 function isStop(value: unknown): boolean {

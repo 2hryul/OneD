@@ -13,7 +13,7 @@ const KINDS: Record<Exclude<ChangeKind, 'reordered'>, readonly (keyof DesignNode
   moved: ['x', 'y', 'transform', 'parentId'],
   resized: ['width', 'height'],
   style: ['fills', 'strokes', 'effects', 'opacity', 'radius', 'fontSize', 'fontFamily', 'fontWeight', 'lineHeight', 'letterSpacing', 'textAlign', 'verticalAlign',
-    'hidden', 'layout', 'item', 'constraints', 'vectorPaths', 'path', 'boolOp', 'mask', 'clipContent', 'viewBox', 'fillRule'],
+    'textCase', 'textDecoration', 'paragraphs', 'hidden', 'layout', 'item', 'constraints', 'vectorPaths', 'path', 'boolOp', 'mask', 'clipContent', 'viewBox', 'fillRule'],
   text: ['text', 'spans'],
   renamed: ['name']
 };

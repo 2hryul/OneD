@@ -83,7 +83,8 @@ function topLevelEntries(fig: FigDocument, accept: (node: FigNode) => boolean): 
   const idOf = (node: FigNode): string => `${node.guid?.sessionID}:${node.guid?.localID}`;
   for (const page of fig.nodes.filter((node) => node.type === 'CANVAS' && !(node as { internalOnly?: boolean }).internalOnly)) {
     const add = (node: FigNode): void => {
-      if (node.size && node.type !== 'SECTION' && accept(node)) entries.push({ id: idOf(node), name: node.name || idOf(node), page: page.name ?? '', width: Math.round(node.size.x), height: Math.round(node.size.y), type: String(node.type) });
+      const size = figSize(node);
+      if (size && node.type !== 'SECTION' && accept(node)) entries.push({ id: idOf(node), name: node.name || idOf(node), page: page.name ?? '', width: Math.round(size.x), height: Math.round(size.y), type: String(node.type) });
     };
     for (const top of childrenOf(fig, idOf(page))) {
       if (top.type === 'SECTION') childrenOf(fig, idOf(top)).forEach(add);
@@ -138,6 +139,17 @@ function toType(node: FigNode): NodeType {
 }
 
 /** Figma 지역 행렬(m00 m01 m02 / m10 m11 m12)을 CSS 순서 [a b c d e f]로. */
+/**
+ * 노드 크기. Figma는 보이는 자식이 없는 그룹(자식을 모두 숨긴 그룹)의 크기를 NaN으로 저장한다.
+ * 그대로 쓰면 JSON 저장 때 null이 되어 문서를 다시 열 수 없으므로, 유한하지 않은 축은 0(빈 상자)으로 읽는다.
+ * 그룹은 편집할 때 자식 상자로 다시 맞춰지므로, 숨긴 자식을 보이게 하면 크기가 돌아온다.
+ */
+function figSize(node: FigNode): { x: number; y: number } | undefined {
+  if (!node.size) return undefined;
+  const axis = (value: number): number => (Number.isFinite(value) ? value : 0);
+  return { x: axis(node.size.x), y: axis(node.size.y) };
+}
+
 function figMatrix(node: FigNode): Matrix {
   const t = node.transform;
   return t ? [t.m00, t.m10, t.m01, t.m11, t.m02, t.m12] : [1, 0, 0, 1, 0, 0];
@@ -159,7 +171,9 @@ function placeBox(world: Matrix, width: number, height: number): { x: number; y:
 export function importFigNode(fig: FigDocument, rootId: string, options: FigImportOptions = {}): FigImportResult {
   const root = fig.nodeMap.get(rootId);
   if (!root) throw new Error(`Figma 노드 ${rootId}를 찾지 못했습니다.`);
-  if (!root.size) throw new Error('크기가 없는 노드는 가져올 수 없습니다. 프레임을 선택하세요.');
+  // 페이지(CANVAS)는 크기가 없다. REST 변환은 크기를 0으로 채우므로 size만 보면 통과해 0.01px 루트가 된다.
+  const rootSize = figSize(root);
+  if (!rootSize || (rootSize.x === 0 && rootSize.y === 0) || root.type === 'CANVAS') throw new Error('크기가 없는 노드는 가져올 수 없습니다. 프레임을 선택하세요.');
   const state = createState(fig, options);
   const rootWorld = linearPart(figMatrix(root));
   walk(state, { source: root, id: rootId, parentId: null, world: rootWorld, isRoot: true, symbolTrail: new Set(), overrides: [], modes: ancestorModes(fig, root) });
@@ -206,7 +220,7 @@ function importMains(state: WalkState): MainImport {
     walk(state, { source, id: rootId, parentId: null, world: linearPart(figMatrix(source)), isRoot: true, symbolTrail: new Set([symbolId]), overrides: [], modes: ancestorModes(state.fig, source) });
     // 메인들을 세로로 늘어놓는다. 가져오기는 루트를 원점에 두므로 이번에 추가된 도형만 아래로 민다.
     for (const node of result.nodes.slice(start)) node.y += offsetY;
-    offsetY += (source.size?.y ?? 0) + 200;
+    offsetY += (figSize(source)?.y ?? 0) + 200;
     registerMains(state, source, rootId, result);
     for (const used of state.instanceSymbols.values()) if (!result.mainIdOf.has(used)) queue.push(used);
   }
@@ -406,8 +420,9 @@ function convertNode(state: WalkState, node: FigNode, id: string, parentId: stri
   const layout = type === 'frame' ? figLayout(state.sink, node, id) : undefined;
   const item = figItem(node, type, layout, parentLayout);
   const constraints = parentLayout ? undefined : figConstraints(node);
-  const width = Math.max(0.01, Math.round(node.size!.x * 100) / 100);
-  const height = Math.max(0.01, Math.round(node.size!.y * 100) / 100);
+  const size = figSize(node)!;
+  const width = Math.max(0.01, Math.round(size.x * 100) / 100);
+  const height = Math.max(0.01, Math.round(size.y * 100) / 100);
   const strokes = type === 'vector' || type === 'text' ? [] : figStrokes(state.sink, node, id);
   const effects = figEffects(state.sink, node, id);
   const base: NodeInput = {

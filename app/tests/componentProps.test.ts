@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { transformSync } from 'esbuild';
 import type { FigDocument, FigNode } from 'openfig-core';
-import { parseDocument, solid, walkPage, type DesignDocument, type NodeInput } from '../src/model';
+import { parseDocument, solid, walkPage, type DesignDocument, type Layout, type NodeInput } from '../src/model';
 import { addShape, applyChanges, updateShape, type Transaction } from '../src/changes';
 import { createComponent, createInstance } from '../src/components';
 import { addComponentProp, removeComponentProp, setInstanceProp, updateComponentProp } from '../src/componentProps';
@@ -97,6 +97,35 @@ describe('component properties', () => {
     transformSync(main, { loader: 'tsx', jsx: 'automatic' });
     const usage = exportTsx(doc, PAGE, instance).code;
     expect(usage).toContain('export function Card');
+  });
+
+  it('passes multi-line text values as JS strings and lets fixed-width prop text wrap', () => {
+    let { doc } = cardDoc();
+    const value = 'Line 1\nA & B "quoted"';
+    doc = commit(doc, addComponentProp(doc, PAGE, 'title', 'text', 'Title', 'p-title'));
+    doc = applyChanges(doc, addShape(doc, PAGE, { id: 'screen', type: 'frame', name: 'Screen', parentId: null, x: 0, y: 200, width: 600, height: 200, fills: [] }).redo);
+    const created = createInstance(doc, PAGE, 'c-card', { parentId: 'screen', x: 20, y: 20 }, () => 'placed');
+    doc = applyChanges(doc, created.tx.redo);
+    doc = commit(doc, setInstanceProp(doc, PAGE, created.rootId, 'p-title', value));
+    const out = exportTsx(doc, PAGE, 'screen');
+    // JSX 속성 문자열("…\n…")은 escape를 풀지 않아 화면에 \n이 글자로 나오고, "가 들면 컴파일되지 않는다.
+    expect(out.code).toContain(`title={${JSON.stringify(value)}}`);
+    const compiled = transformSync(out.code, { loader: 'tsx', jsx: 'automatic', format: 'cjs' }).code;
+    expect(compiled).toContain('Line 1\\nA & B');
+    expect(compiled).not.toContain('Line 1\\\\nA');
+    // 메인 견본 글("Hello")이 한 줄이어도 인스턴스 값은 길 수 있으므로 고정 폭 prop 글자는 줄을 바꾼다.
+    const css = out.files.filter((file) => file.path.endsWith('.css')).map((file) => String(file.data)).join('\n');
+    expect(css).toMatch(/\.card__title \{[^}]*white-space: pre-wrap;/);
+  });
+
+  it('lets a hug-height component root grow with longer instance text', () => {
+    let { doc } = cardDoc();
+    const column: Layout = { type: 'flex', direction: 'column', wrap: false, gap: 8, crossGap: 0, padding: [10, 10, 10, 10], justify: 'start', align: 'start' };
+    doc = applyChanges(doc, updateShape(doc, PAGE, 'card', { layout: column, item: { v: 'auto' } }).redo);
+    const css = exportTsx(doc, PAGE, 'card').files.filter((file) => file.path.endsWith('.css')).map((file) => String(file.data)).join('\n');
+    const root = css.match(/\n\.card \{[^}]*\}/)![0];
+    expect(root).toContain('min-height: 80px;');
+    expect(root).not.toMatch(/[^-]height:/);
   });
 });
 

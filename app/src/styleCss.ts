@@ -1,7 +1,7 @@
-import { primaryColor, type DesignNode, type GradientStop, type ImageAdjust, type ImageFit, type Paint, type UnitPoint } from './model';
+import { primaryColor, type DesignNode, type GradientStop, type ImageAdjust, type ImageFit, type Paint, type TextCase, type TextDecoration, type TextParagraph, type TextSpan, type UnitPoint } from './model';
 
 /** 캔버스와 React 출력이 같은 규칙으로 쓰는 CSS 속성 묶음. React style 객체 키 이름을 쓴다. */
-export type CssStyle = Partial<Record<'background' | 'boxShadow' | 'outline' | 'outlineOffset' | 'filter' | 'backdropFilter' | 'color' | 'textAlign' | 'lineHeight' | 'letterSpacing' | 'justifyContent', string>>;
+export type CssStyle = Partial<Record<'background' | 'boxShadow' | 'outline' | 'outlineOffset' | 'filter' | 'backdropFilter' | 'color' | 'textAlign' | 'lineHeight' | 'letterSpacing' | 'textTransform' | 'textDecoration' | 'justifyContent', string>>;
 
 /** assetId를 이미지 주소로 바꾼다. 캔버스는 IndexedDB의 object URL을, React 출력은 상대 경로를 준다. 없으면 null. */
 export type AssetResolver = (assetId: string) => string | null;
@@ -115,21 +115,73 @@ export function fontStack(family?: string): string {
   return family ? `'${family.replace(/['\\]/g, '')}', ${DEFAULT_FONT_STACK}` : DEFAULT_FONT_STACK;
 }
 
+/**
+ * 글자색. 맨 위 채우기의 투명도를 색에 넣는다(Figma 글자색은 흔히 검정 + 투명도 87%·60%처럼 저장된다).
+ * 노드 opacity는 도형 전체에 따로 걸리므로 여기에 넣지 않는다.
+ */
+export function textColor(node: Pick<DesignNode, 'fills'>): string {
+  const top = [...node.fills].reverse().find((paint) => paint.type === 'solid' || paint.type === 'linear' || paint.type === 'radial');
+  return withAlpha(primaryColor(node, '#17223a'), top?.opacity ?? 1);
+}
+
+export const TEXT_TRANSFORM: Record<TextCase, string> = { upper: 'uppercase', lower: 'lowercase', title: 'capitalize' };
+export const TEXT_DECORATION_LINE: Record<TextDecoration, string> = { underline: 'underline', strikethrough: 'line-through' };
+
+/** Canvas처럼 CSS text-transform이 없는 곳에서 그릴 글자. title은 CSS capitalize처럼 단어 첫 글자만 키운다. */
+export function casedText(text: string, textCase?: TextCase): string {
+  if (textCase === 'upper') return text.toUpperCase();
+  if (textCase === 'lower') return text.toLowerCase();
+  if (textCase === 'title') return text.replace(/(^|\s)(\p{L})/gu, (_, space: string, letter: string) => space + letter.toUpperCase());
+  return text;
+}
+
+/** 목록 한 단계의 들여쓰기(px). Figma 기본 목록과 같다: 기호는 단계 칸 가운데, 글은 칸 오른쪽에서 시작한다. */
+export const LIST_INDENT = 24;
+
+/** 문단마다 목록 기호(없으면 null). 번호 목록은 같은 단계의 연속 문단끼리 1부터 센다. */
+export function listMarkers(paragraphs: readonly TextParagraph[] | undefined): Array<string | null> {
+  const counters: number[] = [];
+  return (paragraphs ?? []).map((paragraph) => {
+    if (!paragraph.list) { counters.length = 0; return null; }
+    const level = Math.max(1, paragraph.indent ?? 1);
+    counters.length = level; // 더 깊은 단계 번호는 새로 센다
+    counters[level - 1] = (counters[level - 1] ?? 0) + 1;
+    return paragraph.list === 'bullet' ? '•' : `${counters[level - 1]}.`;
+  });
+}
+
 /** 텍스트 도형의 글자 스타일. 세로 정렬은 텍스트 요소를 세로 flex로 두고 justify-content로 맞춘다. */
 export function textCss(node: DesignNode): CssStyle {
-  const style: CssStyle = { color: primaryColor(node, '#17223a') };
+  const style: CssStyle = { color: textColor(node) };
   if (node.textAlign) style.textAlign = node.textAlign;
   if (node.lineHeight !== undefined) style.lineHeight = `${node.lineHeight}px`;
   if (node.letterSpacing !== undefined) style.letterSpacing = `${node.letterSpacing}px`;
+  if (node.textCase) style.textTransform = TEXT_TRANSFORM[node.textCase];
+  if (node.textDecoration) style.textDecoration = TEXT_DECORATION_LINE[node.textDecoration];
   style.justifyContent = node.verticalAlign === 'middle' ? 'center' : node.verticalAlign === 'bottom' ? 'flex-end' : 'flex-start';
   return style;
 }
 
+export type TextRun = { text: string; span?: TextSpan };
+
+/** 글자 조각을 문단(\n)별로 나누고 문단마다 목록 모양·기호를 붙인다. 문단 사이의 \n은 빠진다. */
+export function paragraphRuns(node: Pick<DesignNode, 'text' | 'spans' | 'paragraphs'>): Array<{ paragraph: TextParagraph; marker: string | null; runs: TextRun[] }> {
+  const groups: TextRun[][] = [[]];
+  for (const run of textRuns(node)) {
+    run.text.split('\n').forEach((part, index) => {
+      if (index > 0) groups.push([]);
+      if (part) groups[groups.length - 1]!.push({ text: part, span: run.span });
+    });
+  }
+  const markers = listMarkers(node.paragraphs);
+  return groups.map((runs, index) => ({ paragraph: node.paragraphs?.[index] ?? {}, marker: markers[index] ?? null, runs }));
+}
+
 /** 텍스트를 스타일 구간별 조각으로 나눈다. 구간이 없거나 덮지 않는 글자는 스타일 없는 조각이 된다. */
-export function textRuns(node: Pick<DesignNode, 'text' | 'spans'>): Array<{ text: string; span?: NonNullable<DesignNode['spans']>[number] }> {
+export function textRuns(node: Pick<DesignNode, 'text' | 'spans'>): TextRun[] {
   const text = node.text ?? '';
   const spans = [...(node.spans ?? [])].filter((span) => span.end > span.start).sort((a, b) => a.start - b.start);
-  const runs: Array<{ text: string; span?: NonNullable<DesignNode['spans']>[number] }> = [];
+  const runs: TextRun[] = [];
   let cursor = 0;
   for (const span of spans) {
     const start = Math.max(cursor, Math.min(span.start, text.length));

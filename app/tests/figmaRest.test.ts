@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { FigmaApiError, fetchFigmaFrame, listFigmaFrames, parseFigmaLink, readFigmaToken, restToFig, writeFigmaToken, type RestNode, type RestNodesResponse } from '../src/figmaRest';
+import { FigmaApiError, FigmaPageLinkError, fetchFigmaFrame, listFigmaFrames, parseFigmaLink, readFigmaToken, restToFig, writeFigmaToken, type RestNode, type RestNodesResponse } from '../src/figmaRest';
 import { importFigNode } from '../src/figmaImport';
 import { diffImport } from '../src/importDiff';
 import type { DesignNode } from '../src/model';
@@ -180,13 +180,14 @@ describe('Figma REST requests', () => {
     const steps: string[] = [];
     const { fig, fileName, missingImages } = await fetchFigmaFrame(link, 'figd_test', fetcher, (step) => steps.push(step));
     expect(calls.map((call) => call.url)).toEqual([
+      'https://api.figma.com/v1/files/AbC123/nodes?ids=1%3A2&depth=2',
       'https://api.figma.com/v1/files/AbC123/nodes?ids=1%3A2&geometry=paths',
       'https://api.figma.com/v1/files/AbC123/nodes?ids=2%3A0&geometry=paths',
       'https://api.figma.com/v1/files/AbC123/images',
       'https://s3.example/abc123'
     ]);
     // 토큰은 Figma API에만 보내고, 그림 주소(서명된 저장소 주소)에는 보내지 않는다.
-    expect(calls.map((call) => call.token)).toEqual(['figd_test', 'figd_test', 'figd_test', undefined]);
+    expect(calls.map((call) => call.token)).toEqual(['figd_test', 'figd_test', 'figd_test', 'figd_test', undefined]);
     expect(fileName).toBe('Shop');
     expect(missingImages).toBe(0);
     expect(fig.images.get('abc123')).toEqual(PNG);
@@ -220,6 +221,43 @@ describe('Figma REST requests', () => {
       { id: '9:2', name: 'Checkout', page: 'Screens', width: 390, height: 844, type: 'FRAME' }
     ] });
     expect(calls[0]!.url).toBe('https://api.figma.com/v1/files/AbC123?depth=3');
+  });
+
+  it('offers the frames of the page when the link points at a page, without downloading the page', async () => {
+    const page = { id: '0:1', name: 'Welcome', type: 'CANVAS', children: [
+      { id: '1:2', name: 'Home', type: 'FRAME', absoluteBoundingBox: { x: 0, y: 0, width: 1440, height: 850 } },
+      { id: '9:1', name: 'Flow', type: 'SECTION', absoluteBoundingBox: { x: 0, y: 0, width: 3000, height: 1000 }, children: [
+        { id: '9:2', name: 'Checkout', type: 'FRAME', absoluteBoundingBox: { x: 0, y: 0, width: 390, height: 844 } }
+      ] }
+    ] };
+    const { calls, fetcher } = fakeFetch([['/nodes?ids=0%3A1', { name: 'Shop', nodes: { '0:1': { document: page } } }]]);
+    const failure = await fetchFigmaFrame({ fileKey: 'AbC123', nodeId: '0:1' }, 't', fetcher).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(FigmaPageLinkError);
+    expect((failure as Error).message).toMatch(/'Welcome' 페이지를 가리킵니다/);
+    expect((failure as FigmaPageLinkError).frames).toEqual([
+      { id: '1:2', name: 'Home', page: 'Welcome', width: 1440, height: 850, type: 'FRAME' },
+      { id: '9:2', name: 'Checkout', page: 'Welcome', width: 390, height: 844, type: 'FRAME' }
+    ]);
+    expect(calls.map((call) => call.url)).toEqual(['https://api.figma.com/v1/files/AbC123/nodes?ids=0%3A1&depth=2']);
+  });
+
+  it('carries REST text case, underline, list lines and fill opacity into the document', () => {
+    const response = screen();
+    const title = response.nodes['1:2']!.document.children![0]!;
+    Object.assign(title, {
+      characters: 'Hi\nOne\nTwo', characterStyleOverrides: [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1], styleOverrideTable: { 1: { textDecoration: 'UNDERLINE', textCase: 'ORIGINAL' } },
+      lineTypes: ['NONE', 'UNORDERED', 'ORDERED'], lineIndentations: [0, 1, 1], fills: [{ ...solid(0, 0, 0), opacity: 0.6 }]
+    });
+    title.style = { ...title.style, textCase: 'UPPER' };
+    const { document } = importFigNode(restToFig([response]), '1:2', { fontAvailable: () => true });
+    const node = document.pages[0]!.objects['1:2/1:3']!;
+    expect(node).toMatchObject({ textCase: 'upper', paragraphs: [{}, { list: 'bullet', indent: 1 }, { list: 'number', indent: 1 }], spans: [{ start: 9, end: 11, textDecoration: 'underline' }] });
+    expect(node.fills[0]).toMatchObject({ color: '#000000', opacity: 0.6 });
+  });
+
+  it('refuses to import a page as the root frame', () => {
+    const page = { id: '0:1', name: 'Welcome', type: 'CANVAS', children: [screen().nodes['1:2']!.document] };
+    expect(() => importFigNode(restToFig([{ name: 'Shop', nodes: { '0:1': { document: page } } }]), '0:1')).toThrow(/프레임을 선택하세요/);
   });
 });
 

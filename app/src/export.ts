@@ -2,7 +2,7 @@ import { variantName, walkPage, type Component, type DesignDocument, type Design
 import { formatTracks } from './gridLayout';
 import { hasMask, maskImageUrl, maskRuns } from './mask';
 import { applyPoint, center, invert, isFlipped, linearPart, multiply, rotationDegrees, worldMatrix } from './geometry';
-import { adjustedImageFill, fontStack, pathPaint, paintsToBackground, strokeAndEffectCss, textCss, textRuns, withAlpha } from './styleCss';
+import { adjustedImageFill, fontStack, LIST_INDENT, paragraphRuns, pathPaint, paintsToBackground, strokeAndEffectCss, TEXT_DECORATION_LINE, TEXT_TRANSFORM, textCss, textRuns, withAlpha, type TextRun } from './styleCss';
 import { pathToD } from './path';
 import { inferFlow, type FlowMargin } from './flowInfer';
 import { cssText, declarations, kebab, tokenCss, tokenVars, typographyVar, uniqueIn, withTokens, type CssRule, type Style, type TokenVars } from './exportCss';
@@ -83,6 +83,15 @@ const LOCAL_NAMES = ['style', 'className', 'rest', 'props', 'fieldId', 'key', 'r
 /** 스타일을 만들 때 도형 밖에서 알아야 하는 것. fluid는 화면 루트, control은 입력 요소(input·textarea), asset은 그림 파일 이름(파일이 없으면 null)이다. */
 interface StyleHints { fluid?: boolean; control?: boolean; asset: (assetId: string) => string | null; flowParent?: boolean }
 
+/**
+ * JSX 속성 값. JSX 속성 문자열은 \n 같은 escape를 풀지 않고(글자 그대로 \n이 보인다) &amp; 같은 HTML 개체는 푼다.
+ * escape나 &가 든 값은 JS 식으로 감싸 디자인 글자 그대로 넘긴다.
+ */
+function jsxValue(value: string): string {
+  const literal = JSON.stringify(value);
+  return /[\\&]/.test(literal) ? `{${literal}}` : literal;
+}
+
 /** CSS url()에 쓸 그림 경로. 파일이 없으면 null이라 paintsToBackground가 빈 자리(체크무늬)를 그린다. */
 const assetUrl = (asset: StyleHints['asset']) => (assetId: string): string | null => { const file = asset(assetId); return file === null ? null : `./assets/${file}`; };
 
@@ -93,9 +102,10 @@ const assetUrl = (asset: StyleHints['asset']) => (assetId: string): string | nul
  */
 function placement(node: DesignNode, parent: DesignNode | null, hints: Partial<StyleHints> = {}): Style {
   if (!parent) {
-    return hints.fluid
-      ? { position: 'relative', width: '100%', maxWidth: node.width, minHeight: node.height, boxSizing: 'border-box' }
-      : { position: 'relative', width: node.width, height: node.height, boxSizing: 'border-box' };
+    if (hints.fluid) return { position: 'relative', width: '100%', maxWidth: node.width, minHeight: node.height, boxSizing: 'border-box' };
+    // 오토 레이아웃 높이가 내용에 맞춤(hug)이면 인스턴스 글이 길어질 때 Figma처럼 늘어나야 한다. 디자인 높이는 최소값으로 지킨다.
+    const hugHeight = Boolean(node.layout) && node.item?.v === 'auto';
+    return { position: 'relative', width: node.width, ...(hugHeight ? { minHeight: node.height } : { height: node.height }), boxSizing: 'border-box' };
   }
   const inFlow = Boolean(parent.layout) && !node.item?.absolute;
   return inFlow ? flowPlacement(node, parent, Boolean(hints.control)) : absolutePlacement(node, parent, Boolean(hints.flowParent));
@@ -364,7 +374,7 @@ function clickAttrs(context: RenderContext, node: DesignNode, tag: string): stri
       // 파일에서 온 주소라 http·https만 코드에 쓴다(javascript: 등은 버린다).
       const url = safeUrl(action.url);
       if (!url) return [];
-      return tag === 'a' ? [`href=${JSON.stringify(url)}`, 'target="_blank"', 'rel="noreferrer"'] : [`onClick={() => window.open(${JSON.stringify(url)}, '_blank', 'noreferrer')}`];
+      return tag === 'a' ? [`href=${jsxValue(url)}`, 'target="_blank"', 'rel="noreferrer"'] : [`onClick={() => window.open(${JSON.stringify(url)}, '_blank', 'noreferrer')}`];
     }
     case 'open-overlay':
     case 'toggle-overlay': {
@@ -404,7 +414,7 @@ function controlProps(context: RenderContext, node: DesignNode): { value: string
 interface ExportState {
   doc: DesignDocument; plans: Map<string, ComponentPlan>; names: Set<string>; classes: Set<string>; rules: CssRule[]; vars: TokenVars;
   images: Map<string, string>; assets: Set<string>; missing: Set<string>; assetFile: (assetId: string) => string; hasAsset: (assetId: string) => boolean; usesId: boolean;
-  flow: { margins: ReadonlyMap<string, FlowMargin>; inferred: ReadonlySet<string>; zIndex: ReadonlyMap<string, number>; gutters: ReadonlySet<string>; wrappers?: ReadonlySet<string> };
+  flow: { margins: ReadonlyMap<string, FlowMargin>; inferred: ReadonlySet<string>; zIndex: ReadonlyMap<string, number>; gutters: ReadonlySet<string>; wrappers?: ReadonlySet<string>; overlays?: ReadonlySet<string> };
   illustrations: ReadonlySet<string>; generated: Map<string, { file: string; data: string }>;
   /** 그림 id → 사람이 읽는 파일 이름(레이어 이름-해시 앞 6자.확장자). 처음 쓴 도형의 이름으로 정한다. */
   assetNames: Map<string, string>;
@@ -543,8 +553,8 @@ function visibleChildren(context: Pick<RenderContext, 'page' | 'hidden'>, node: 
  * variant Type 값으로 폼 필드인 컴포넌트에서 제목·입력 상자·입력 글자를 찾는다.
  * 상자는 이름이 Type 값(txt, select 등)이나 input인 자식, 없으면 선·채우기가 있고 글자가 든 프레임이다. 제목은 상자 앞의 글자 든 자식이다.
  */
-function planField(page: Page, hidden: ReadonlySet<string>, root: DesignNode, variant: Record<string, string> | undefined): FieldPlan | undefined {
-  const kind = fieldKind(variant);
+function planField(page: Page, hidden: ReadonlySet<string>, root: DesignNode, variant: Record<string, string> | undefined, setName?: string): FieldPlan | undefined {
+  const kind = fieldKind(variant, setName);
   if (!kind) return undefined;
   const children = visibleChildren({ page, hidden }, root);
   const named = (child: DesignNode): boolean => child.type !== 'text' && (child.name.trim().toLowerCase() === kind.value || hasRole(child, 'input'));
@@ -606,7 +616,7 @@ function illustrationElement(node: DesignNode, context: RenderContext): Element 
     state.generated.set(node.id, entry);
   }
   const alt = node.role === 'decoration' ? '' : altText(node.name);
-  return { tag: 'img', attrs: [`alt=${JSON.stringify(alt)}`], reset: { display: 'block' }, phrasing: true, assetId: `${GENERATED}${entry.file}` };
+  return { tag: 'img', attrs: [`alt=${jsxValue(alt)}`], reset: { display: 'block' }, phrasing: true, assetId: `${GENERATED}${entry.file}` };
 }
 
 /** 도형에 맞는 HTML 요소. input 이름 컨테이너를 만나면 그 안의 첫 텍스트를 입력창으로 예약한다. */
@@ -751,6 +761,13 @@ function flowSpacing(state: ExportState, node: DesignNode, parent: DesignNode | 
   if (zIndex !== undefined) style.zIndex = String(zIndex);
 }
 
+const CLICKABLE_TAGS = new Set(['a', 'button', 'input', 'textarea', 'select', 'label']);
+
+function underOverlay(page: Page, node: DesignNode, overlays: ReadonlySet<string>): boolean {
+  for (let id = node.parentId; id; id = page.objects[id]?.parentId ?? null) if (overlays.has(id)) return true;
+  return false;
+}
+
 /** 도형의 CSS 규칙을 만든다. 요소 초기화 스타일 위에 도형 스타일을 덮고, 글자 스타일과 토큰 값은 변수로 바꾼다. */
 function addRule(context: RenderContext, className: string, node: DesignNode, parent: DesignNode | null, element: Element, extra: Style = {}): void {
   const { state } = context;
@@ -762,7 +779,13 @@ function addRule(context: RenderContext, className: string, node: DesignNode, pa
     return assetPath(state, id);
   } };
   const style: Style = { ...element.reset, ...styleFor(node, parent, hints), ...extra };
+  // 컴포넌트 안 고정 폭 글자가 prop이면 인스턴스마다 글이 바뀐다. 메인 견본 글이 한 줄이라는 추정으로 줄바꿈을 막으면 긴 값이 상자 밖으로 넘친다.
+  if (context.component && node.type === 'text' && node.item?.h !== 'auto' && context.textProp(node)) Object.assign(style, WRAP);
   flowSpacing(state, node, parent, style);
+  // 흐름 위 덮개는 디자인에서 클릭이 없던 투명 프레임이라 아래 입력·버튼의 클릭을 막는다. 덮개는 통과시키고, 그 안의 누를 수 있는 요소만 클릭을 받는다.
+  const overlays = state.flow.overlays;
+  if (overlays?.has(node.id)) style.pointerEvents = 'none';
+  else if (overlays?.size && CLICKABLE_TAGS.has(element.tag) && underOverlay(context.page, node, overlays)) style.pointerEvents = 'auto';
   if (element.tag === 'img') delete style.background;
   // 일러스트 SVG에는 채우기·선·그림자·흐림·투명도·모서리 자르기가 이미 들어 있다. CSS로 한 번 더 걸지 않는다.
   if (element.assetId?.startsWith(GENERATED)) {
@@ -925,7 +948,7 @@ function checkboxRole(context: RenderContext, node: DesignNode): (NonNullable<Re
 function choiceInput(context: RenderContext, choice: NonNullable<RenderContext['choice']> & { label?: string }): string {
   const className = uniqueIn(context.classes, `${context.block}__control`);
   context.rules.push({ selector: `.${className}`, style: VISUALLY_HIDDEN });
-  const attrs = [`type="${choice.type}"`, ...(choice.state.checked ? ['defaultChecked'] : []), ...(choice.state.disabled ? ['disabled'] : []), ...(choice.label ? [`aria-label=${JSON.stringify(choice.label)}`] : [])];
+  const attrs = [`type="${choice.type}"`, ...(choice.state.checked ? ['defaultChecked'] : []), ...(choice.state.disabled ? ['disabled'] : []), ...(choice.label ? [`aria-label=${jsxValue(choice.label)}`] : [])];
   return `<input className="${className}" ${attrs.join(' ')} />`;
 }
 
@@ -943,36 +966,65 @@ function textJsx(node: DesignNode, element: Element, open: string, className: st
     const controlled = control ? ` value={${control.value}} onChange={(event) => ${control.change}?.(event.target.value)}` : '';
     return `<${open}${controlled} ${valueAttr}={${fallback}${JSON.stringify(node.text ?? '')}} />`;
   }
-  const runs = node.spans?.length ? spanRuns(node, className, context) : null;
+  const lists = node.paragraphs?.some((paragraph) => paragraph.list);
+  const runs = node.spans?.length || lists ? richText(node, className, context, Boolean(lists)) : null;
   return `<${open}>{${fallback}${runs ?? JSON.stringify(node.text ?? '')}}</${element.tag}>`;
 }
 
-/** 글자 구간을 span으로. 구간 스타일(크기·굵기·글꼴·색)은 구간 클래스 규칙이 된다. */
-function spanRuns(node: DesignNode, className: string, context: RenderContext): string {
-  const parts = textRuns(node).map((run) => {
-    if (!run.span) return `{${JSON.stringify(run.text)}}`;
-    const runClass = uniqueIn(context.classes, `${className}-run`);
-    const style: Style = {};
-    if (run.span.fontSize !== undefined) style.fontSize = run.span.fontSize;
-    if (run.span.fontWeight !== undefined) style.fontWeight = run.span.fontWeight;
-    if (run.span.fontFamily) style.fontFamily = fontStack(run.span.fontFamily);
-    // 구간의 글꼴·굵기도 fonts.css가 불러오도록 쓰인 글꼴 목록에 넣는다(굵기만 바꾼 구간은 도형 글꼴의 그 굵기다).
-    const family = run.span.fontFamily ?? node.fontFamily;
-    if (family && (run.span.fontFamily || run.span.fontWeight !== undefined)) {
-      const weights = context.state.vars.families.get(family) ?? new Set<number>();
-      weights.add(run.span.fontWeight ?? node.fontWeight ?? 400);
-      context.state.vars.families.set(family, weights);
-    }
-    if (run.span.color) style.color = run.span.color;
-    context.rules.push({ selector: `.${runClass}`, style: withTokens(style, { ...node, tokens: undefined }, context.state.vars) });
-    return `<span className="${runClass}">{${JSON.stringify(run.text)}}</span>`;
+/**
+ * 구간·목록이 있는 글. 텍스트 요소는 세로 정렬 때문에 세로 flex라서, 조각을 바로 넣으면 조각마다 한 줄이 된다.
+ * 한 span으로 감싸 그 안에서는 글처럼 이어 흐르게 한다. 목록이 있으면 문단마다 블록 span과 기호를 둔다.
+ */
+function richText(node: DesignNode, className: string, context: RenderContext, lists: boolean): string {
+  if (!lists) return `<span>${textRuns(node).map((run) => runJsx(node, run, className, context)).join('')}</span>`;
+  const classes = new Map<number, { item: string; marker: string }>();
+  const classesFor = (indent: number): { item: string; marker: string } => {
+    const found = classes.get(indent);
+    if (found) return found;
+    const made = { item: uniqueIn(context.classes, `${className}-item`), marker: uniqueIn(context.classes, `${className}-marker`) };
+    // 기호는 단계 칸 가운데에 두고 글은 칸 오른쪽부터 시작한다. 줄이 넘쳐도 둘째 줄이 글 시작에 맞는다.
+    context.rules.push({ selector: `.${made.item}`, style: { display: 'block', position: 'relative', paddingLeft: indent * LIST_INDENT } });
+    context.rules.push({ selector: `.${made.marker}`, style: { position: 'absolute', left: (indent - 1) * LIST_INDENT, width: LIST_INDENT, textAlign: 'center', textDecoration: 'none' } });
+    classes.set(indent, made);
+    return made;
+  };
+  const plain = uniqueIn(context.classes, `${className}-para`);
+  context.rules.push({ selector: `.${plain}`, style: { display: 'block' } });
+  const paragraphs = paragraphRuns(node).map(({ paragraph, marker, runs }) => {
+    // 빈 문단도 한 줄 높이를 차지하도록 폭 없는 공백을 둔다.
+    const body = runs.length ? runs.map((run) => runJsx(node, run, className, context)).join('') : '{"\\u200b"}';
+    if (!marker) return `<span className="${plain}">${body}</span>`;
+    const { item, marker: markerClass } = classesFor(Math.max(1, paragraph.indent ?? 1));
+    return `<span className="${item}"><span className="${markerClass}" aria-hidden="true">{${JSON.stringify(marker)}}</span>${body}</span>`;
   });
-  return `<>${parts.join('')}</>`;
+  return `<span>${paragraphs.join('')}</span>`;
+}
+
+/** 글자 조각 하나. 구간 스타일(크기·굵기·글꼴·색·대소문자·밑줄)은 구간 클래스 규칙이 된다. */
+function runJsx(node: DesignNode, run: TextRun, className: string, context: RenderContext): string {
+  if (!run.span) return `{${JSON.stringify(run.text)}}`;
+  const runClass = uniqueIn(context.classes, `${className}-run`);
+  const style: Style = {};
+  if (run.span.fontSize !== undefined) style.fontSize = run.span.fontSize;
+  if (run.span.fontWeight !== undefined) style.fontWeight = run.span.fontWeight;
+  if (run.span.fontFamily) style.fontFamily = fontStack(run.span.fontFamily);
+  // 구간의 글꼴·굵기도 fonts.css가 불러오도록 쓰인 글꼴 목록에 넣는다(굵기만 바꾼 구간은 도형 글꼴의 그 굵기다).
+  const family = run.span.fontFamily ?? node.fontFamily;
+  if (family && (run.span.fontFamily || run.span.fontWeight !== undefined)) {
+    const weights = context.state.vars.families.get(family) ?? new Set<number>();
+    weights.add(run.span.fontWeight ?? node.fontWeight ?? 400);
+    context.state.vars.families.set(family, weights);
+  }
+  if (run.span.color) style.color = run.span.color;
+  if (run.span.textCase) style.textTransform = TEXT_TRANSFORM[run.span.textCase];
+  if (run.span.textDecoration) style.textDecoration = TEXT_DECORATION_LINE[run.span.textDecoration];
+  context.rules.push({ selector: `.${runClass}`, style: withTokens(style, { ...node, tokens: undefined }, context.state.vars) });
+  return `<span className="${runClass}">{${JSON.stringify(run.text)}}</span>`;
 }
 
 /** svg 여는 태그의 나머지 속성과 경로들. 편집 경로·불리언은 결과 경로 하나로, 가져온 벡터는 경로 목록으로 낸다. */
 function vectorBody(node: DesignNode): string {
-  const hide = node.role === 'image' ? `role="img" aria-label=${JSON.stringify(cleanName(node.name))}` : 'aria-hidden="true"';
+  const hide = node.role === 'image' ? `role="img" aria-label=${jsxValue(cleanName(node.name))}` : 'aria-hidden="true"';
   if (node.path) {
     const paint = pathPaint(node);
     const attrs = `fill=${JSON.stringify(paint.fill)}${paint.fillRule ? ` fillRule="${paint.fillRule}"` : ''}${paint.stroke ? ` stroke=${JSON.stringify(paint.stroke)} strokeWidth={${paint.strokeWidth}}` : ''}`;
@@ -1079,7 +1131,7 @@ function renderRoot(state: ExportState, page: Page, root: DesignNode, blockName:
   const hidden = hiddenIn(page, root.id, (node) => Boolean(options.visibleProp?.(node)));
   const variant = options.member?.variant;
   const classes = options.classes ?? state.classes;
-  const field = options.member ? planField(page, hidden, root, variant) : undefined;
+  const field = options.member ? planField(page, hidden, root, variant, options.member.name) : undefined;
   // 화면의 가장 큰 제목이 h1이다. 컴포넌트는 화면 안에 놓이므로 h2부터 쓴다.
   const headings = headingLevels(page, root.id, hidden, options.fluid ? 1 : 2, { rootName: options.member?.name, skip: new Set([field?.labelId, field?.controlId].filter((id): id is string => Boolean(id))) });
   const context: RenderContext = {
@@ -1381,18 +1433,18 @@ function usage(context: RenderContext, node: DesignNode, parent: DesignNode | nu
     const value = component.variant?.[item.key];
     // 인스턴스의 Hover·Pressed 같은 상태는 마우스가 정하므로 넘기지 않는다. Disabled만 prop이다.
     if (item.state) { if (value !== undefined && value === item.state.disabled) attrs.push(item.prop); continue; }
-    if (value !== undefined) attrs.push(item.boolean ? `${item.prop}={${value.toLowerCase() === 'true'}}` : `${item.prop}=${JSON.stringify(value)}`);
+    if (value !== undefined) attrs.push(item.boolean ? `${item.prop}={${value.toLowerCase() === 'true'}}` : `${item.prop}=${jsxValue(value)}`);
   }
   // 인스턴스가 정한 컴포넌트 속성 값을 prop으로 넘긴다.
   for (const [propId, value] of Object.entries(node.propValues ?? {})) {
     const bound = plan.componentProps.get(propId);
-    if (bound) attrs.push(typeof value === 'boolean' ? `${bound.prop}={${value}}` : `${bound.prop}=${JSON.stringify(value)}`);
+    if (bound) attrs.push(typeof value === 'boolean' ? `${bound.prop}={${value}}` : `${bound.prop}=${jsxValue(value)}`);
   }
   for (const text of walkPage(page, [node.id])) {
     if (text.type !== 'text' || text.propRefs?.text || insideNestedInstance(page, text, node.id)) continue;
     const main = text.shapeRef ? findMainShape(state.doc, text.shapeRef) : undefined;
     const prop = main ? plan.textKeys.get(main.id) : undefined;
-    if (prop && main && text.text !== main.text) attrs.push(`${prop}=${JSON.stringify(text.text ?? '')}`);
+    if (prop && main && text.text !== main.text) attrs.push(`${prop}=${jsxValue(text.text ?? '')}`);
   }
   return `<${plan.name} ${attrs.join(' ')} />`;
 }

@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { parseFig, type FigDocument, type FigNode } from 'openfig-core';
 import { parseDocument, sampleDocument, solid, walkPage, type DesignNode } from '../src/model';
-import { linearGradient, paintsToBackground, strokeAndEffectCss, textCss, textRuns, withAlpha } from '../src/styleCss';
+import { casedText, linearGradient, listMarkers, paintsToBackground, paragraphRuns, strokeAndEffectCss, textColor, textCss, textRuns, withAlpha } from '../src/styleCss';
 import { importFigNode } from '../src/figmaImport';
 import { lineHeightPx, letterSpacingPx } from '../src/figStyles';
 import { rotationDegrees } from '../src/geometry';
@@ -166,5 +166,50 @@ describe('vector network paths', () => {
       fills: [{ d: 'M0 0 L20 0 L20 20 L0 0 Z', evenOdd: true }],
       strokes: ['M0 0 L20 0', 'M20 20 L20 0', 'M20 20 L0 0']
     });
+  });
+});
+
+describe('text look helpers', () => {
+  it('puts the fill opacity into the text color', () => {
+    expect(textColor({ fills: [{ type: 'solid', color: '#000000', opacity: 0.87 }] })).toBe('#000000de');
+    expect(textColor({ fills: [] })).toBe('#17223a');
+  });
+
+  it('transforms case like CSS text-transform', () => {
+    expect(casedText('preview the full library', 'upper')).toBe('PREVIEW THE FULL LIBRARY');
+    expect(casedText('über cool', 'title')).toBe('Über Cool');
+    expect(casedText('Keep', undefined)).toBe('Keep');
+  });
+
+  it('numbers ordered list paragraphs per level and restarts after a plain paragraph', () => {
+    expect(listMarkers([{ list: 'number', indent: 1 }, { list: 'number', indent: 2 }, { list: 'number', indent: 1 }, {}, { list: 'number', indent: 1 }, { list: 'bullet', indent: 1 }]))
+      .toEqual(['1.', '1.', '2.', null, '1.', '•']);
+  });
+
+  it('splits runs into paragraphs without the line breaks', () => {
+    const node = { text: 'Intro\nOne two\n', spans: [{ start: 3, end: 9, fontWeight: 700 }], paragraphs: [{}, { list: 'bullet' as const, indent: 1 }] };
+    expect(paragraphRuns(node)).toEqual([
+      { paragraph: {}, marker: null, runs: [{ text: 'Int' }, { text: 'ro', span: node.spans[0] }] },
+      { paragraph: { list: 'bullet', indent: 1 }, marker: '•', runs: [{ text: 'One', span: node.spans[0] }, { text: ' two' }] },
+      { paragraph: {}, marker: null, runs: [] }
+    ]);
+  });
+
+  it('rejects unknown text case, decoration or list values when opening a file', () => {
+    const doc = JSON.parse(JSON.stringify(sampleDocument()));
+    const text = Object.values(doc.pages[0].objects).find((node: any) => node.type === 'text') as any;
+    text.textCase = 'upper'; text.paragraphs = [{ list: 'bullet', indent: 1 }];
+    expect(() => parseDocument(JSON.stringify(doc))).not.toThrow();
+    text.textDecoration = 'blink';
+    expect(() => parseDocument(JSON.stringify(doc))).toThrow(/Invalid text/);
+    delete text.textDecoration;
+    text.paragraphs = [{ list: 'star' }];
+    expect(() => parseDocument(JSON.stringify(doc))).toThrow(/Invalid text/);
+    text.paragraphs = [{ list: 'bullet', indent: -1 }];
+    expect(() => parseDocument(JSON.stringify(doc))).toThrow(/Invalid text/);
+  });
+
+  it('gives an empty text one empty paragraph with no marker', () => {
+    expect(paragraphRuns({ text: '' })).toEqual([{ paragraph: {}, marker: null, runs: [] }]);
   });
 });

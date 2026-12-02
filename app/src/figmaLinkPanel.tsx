@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import type { FigDocument } from 'openfig-core';
 import type { FigFrameEntry } from './figmaImport';
-import { fetchFigmaFrame, listFigmaFrames, parseFigmaLink, readFigmaLink, readFigmaToken, writeFigmaLink, writeFigmaToken } from './figmaRest';
+import { fetchFigmaFrame, FigmaPageLinkError, listFigmaFrames, parseFigmaLink, readFigmaLink, readFigmaToken, writeFigmaLink, writeFigmaToken } from './figmaRest';
 
 const store = (pick: () => Storage): Storage | null => { try { return pick(); } catch { return null; } };
 
@@ -30,7 +30,8 @@ export function FigmaLinkModal({ onImport, onClose }: { onImport: (fig: FigDocum
     writeFigmaToken(session, local, token, remember);
     writeFigmaLink(local, link.trim());
     try {
-      const nodeId = parsed.nodeId ?? (picked || null);
+      // 목록에서 고른 프레임이 링크의 node-id보다 먼저다. 페이지 링크면 링크의 id는 페이지라서 고른 프레임을 가져와야 한다.
+      const nodeId = picked || parsed.nodeId;
       if (!nodeId) {
         setStep('프레임 목록 읽는 중');
         const listed = await listFigmaFrames(parsed, token.trim());
@@ -43,6 +44,10 @@ export function FigmaLinkModal({ onImport, onClose }: { onImport: (fig: FigDocum
       setStep('문서로 바꾸는 중');
       await onImport(fig, nodeId);
     } catch (failure) {
+      if (failure instanceof FigmaPageLinkError) {
+        setFrames(failure.frames);
+        setPicked(failure.frames.length === 1 ? failure.frames[0]!.id : '');
+      }
       setError(failure instanceof Error ? failure.message : String(failure));
     } finally { setStep(''); }
   };
@@ -64,7 +69,7 @@ export function FigmaLinkModal({ onImport, onClose }: { onImport: (fig: FigDocum
         {error ? <p className="form-error" role="alert">{error}</p> : null}
         {step ? <p className="import-progress" role="status">{step}…</p> : null}
         <small>Figma의 설정 → 보안 → 개인 액세스 토큰에서 <b>file_content:read</b> 권한으로 만든 토큰을 넣으세요. 토큰과 디자인은 이 브라우저와 Figma(api.figma.com) 사이에서만 오갑니다. 기억하지 않으면 탭을 닫을 때 지워집니다.</small>
-        <footer><button onClick={onClose}>취소</button><button className="primary" disabled={busy || (Boolean(frames?.length) && !picked && !parseFigmaLink(link)?.nodeId)} onClick={() => void run()}>{busy ? '가져오는 중…' : frames?.length || parseFigmaLink(link)?.nodeId ? '가져오기' : '불러오기'}</button></footer>
+        <footer><button onClick={onClose}>취소</button><button className="primary" disabled={busy || (Boolean(frames?.length) && !picked)} onClick={() => void run()}>{busy ? '가져오는 중…' : frames?.length || parseFigmaLink(link)?.nodeId ? '가져오기' : '불러오기'}</button></footer>
       </section>
     </div>
   );

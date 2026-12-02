@@ -4,7 +4,7 @@ import { addShape, applyChanges, groupShapes, updateShape } from '../src/changes
 import { frameTitleAt, hitTest } from '../src/hitTest';
 import { layerRows } from '../src/selection';
 import { makeLargeDocument, NODES_PER_CARD } from '../src/largeDoc';
-import { FrameCache, drawPage, renderNodes, type View } from '../src/canvasRenderer';
+import { FrameCache, drawPage, layoutText, renderNodes, type View } from '../src/canvasRenderer';
 import type { DesignNode, Page } from '../src/model';
 
 const PAGE = 'page-1';
@@ -130,5 +130,34 @@ describe('layer rows', () => {
     expect(layerRows(page(doc), new Set())).toHaveLength(3);
     // 카드 프레임의 바로 아래 자식은 8개(그룹·버튼 안쪽은 접힘).
     expect(layerRows(page(doc), new Set(['c0-frame'])).length).toBe(3 + 8);
+  });
+});
+
+describe('text lists, case and underline on Canvas', () => {
+  const text = (patch: Partial<DesignNode>): DesignNode => ({ id: 't', type: 'text', name: 'T', parentId: null, x: 0, y: 0, width: 200, height: 72, transform: [1, 0, 0, 1, 0, 0], fills: solid('#000000'), fontSize: 10, lineHeight: 24, ...patch });
+
+  it('indents list paragraphs and puts the marker in the middle of the level slot', () => {
+    // 가짜 measureText는 글자당 6px. 기호 '•'(6px)는 0~24px 칸 가운데인 9px에, 글은 24px에서 시작한다.
+    const lines = layoutText(fakeContext(), text({ text: 'Plans:\nFree plan', paragraphs: [{}, { list: 'bullet', indent: 1 }] }));
+    expect(lines).toHaveLength(2);
+    expect(lines[0]!.pieces.map((piece) => [piece.text, piece.x])).toEqual([['Plans:', 0]]);
+    expect(lines[1]!.pieces.map((piece) => [piece.text, piece.x, Boolean(piece.marker)])).toEqual([['•', 9, true], ['Free', 24, false], [' ', 48, false], ['plan', 54, false]]);
+  });
+
+  it('wraps a long list item back to the item indent, not to the left edge', () => {
+    const lines = layoutText(fakeContext(), text({ width: 60, text: 'aaaa bbbb', paragraphs: [{ list: 'bullet', indent: 1 }] }));
+    expect(lines.map((line) => line.pieces.filter((piece) => !piece.marker && piece.text.trim()).map((piece) => piece.x))).toEqual([[24], [24]]);
+  });
+
+  it('does not add a line for a trailing line break, but keeps an empty list paragraph in the middle', () => {
+    expect(layoutText(fakeContext(), text({ text: 'one\n' }))).toHaveLength(1);
+    const lines = layoutText(fakeContext(), text({ text: 'a\n\nb', paragraphs: [{ list: 'bullet', indent: 1 }, { list: 'bullet', indent: 1 }, { list: 'bullet', indent: 1 }] }));
+    expect(lines).toHaveLength(3);
+    expect(lines.map((line) => line.pieces.filter((piece) => piece.marker).length)).toEqual([1, 1, 1]);
+  });
+
+  it('draws upper case text with the underline the span asks for', () => {
+    const lines = layoutText(fakeContext(), text({ text: 'buy now', textCase: 'upper', spans: [{ start: 4, end: 7, textDecoration: 'underline' }] }));
+    expect(lines[0]!.pieces.map((piece) => [piece.text, piece.decoration])).toEqual([['BUY', undefined], [' ', undefined], ['NOW', 'underline']]);
   });
 });

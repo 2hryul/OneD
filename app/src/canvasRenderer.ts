@@ -1,8 +1,8 @@
-import { primaryColor, type DesignNode, type Matrix, type Page, type Paint } from './model';
+import { type DesignNode, type Matrix, type Page, type Paint, type TextDecoration, type TextSpan } from './model';
 import { boundsOf, multiply, worldCorners, worldMatrix, type Rect } from './geometry';
 import { pathToD } from './path';
 import { maskShapes } from './mask';
-import { DEFAULT_FONT_STACK, fontStack, imageFilterCss, textRuns, withAlpha } from './styleCss';
+import { casedText, DEFAULT_FONT_STACK, fontStack, imageFilterCss, LIST_INDENT, paragraphRuns, textColor, withAlpha } from './styleCss';
 import { glyphOutline } from './glyphs';
 
 /** 화면 상태. pan은 화면 픽셀, zoom은 배율, dpr은 장치 픽셀 비율이다. */
@@ -376,18 +376,20 @@ function drawFrameTitles(state: DrawState, view: View): void {
   ctx.restore();
 }
 
-export interface TextPiece { text: string; font: string; color: string; x: number; width: number }
+/** marker는 목록 기호 조각이다. 줄바꿈 판단에서 빼고, SVG에서 이웃 조각과 합치지 않는다. */
+export interface TextPiece { text: string; font: string; color: string; x: number; width: number; size: number; decoration?: TextDecoration; marker?: boolean }
 export interface TextLine { pieces: TextPiece[]; width: number; height: number; ascent: number; descent: number }
 
 const textCache = new WeakMap<DesignNode, TextLine[]>();
 
-function fontOf(node: DesignNode, span?: NonNullable<DesignNode['spans']>[number]): { font: string; size: number; color: string } {
+function fontOf(node: DesignNode, span?: TextSpan): { font: string; size: number; color: string } {
   const size = span?.fontSize ?? node.fontSize ?? 18;
-  return { font: `${span?.fontWeight ?? node.fontWeight ?? 400} ${size}px ${fontStack(span?.fontFamily ?? node.fontFamily)}`, size, color: span?.color ?? primaryColor(node, '#17223a') };
+  return { font: `${span?.fontWeight ?? node.fontWeight ?? 400} ${size}px ${fontStack(span?.fontFamily ?? node.fontFamily)}`, size, color: span?.color ?? textColor(node) };
 }
 
 /**
  * 글을 상자 너비에 맞춰 줄로 나눈다(CSS pre-wrap과 같게 공백을 지키고 단어 단위로 줄바꿈, \n은 강제 줄바꿈).
+ * 목록 문단은 단계만큼 들여 쓰고 첫 줄 앞에 기호 조각을 둔다. 대소문자 변환은 재기 전에 글자에 적용한다.
  * 노드 객체마다 결과를 보관해, 글을 고치지 않으면 다시 재지 않는다.
  */
 export function layoutText(ctx: CanvasRenderingContext2D, node: DesignNode): TextLine[] {
@@ -396,26 +398,46 @@ export function layoutText(ctx: CanvasRenderingContext2D, node: DesignNode): Tex
   ctx.save();
   ctx.letterSpacing = `${node.letterSpacing ?? 0}px`;
   const lines: TextLine[] = [];
+  const paragraphs = paragraphRuns(node);
+  let indent = 0;
   let line: TextLine = { pieces: [], width: 0, height: 0, ascent: 0, descent: 0 };
-  const push = (): void => { lines.push(line); line = { pieces: [], width: 0, height: 0, ascent: 0, descent: 0 }; };
-  for (const run of textRuns(node)) {
-    const style = fontOf(node, run.span);
-    ctx.font = style.font;
-    const metrics = ctx.measureText('Hg');
-    const height = node.lineHeight ?? style.size * 1.15;
-    for (const token of run.text.split(/(\n|\s+)/).filter((part) => part.length > 0)) {
-      if (token === '\n') { line.height ||= height; push(); continue; }
-      const width = ctx.measureText(token).width;
-      if (line.pieces.length && !/^\s+$/.test(token) && line.width + width > node.width + 0.5) push();
-      if (/^\s+$/.test(token) && line.pieces.length === 0 && lines.length > 0) continue;
-      line.pieces.push({ text: token, font: style.font, color: style.color, x: line.width, width });
-      line.width += width;
-      line.height = Math.max(line.height, height);
-      line.ascent = Math.max(line.ascent, metrics.fontBoundingBoxAscent);
-      line.descent = Math.max(line.descent, metrics.fontBoundingBoxDescent);
+  const push = (): void => { lines.push(line); line = { pieces: [], width: indent, height: 0, ascent: 0, descent: 0 }; };
+  const hasContent = (): boolean => line.pieces.some((piece) => !piece.marker);
+  const place = (piece: Omit<TextPiece, 'x'>, x: number, height: number, metrics: TextMetrics): void => {
+    line.pieces.push({ ...piece, x });
+    line.height = Math.max(line.height, height);
+    line.ascent = Math.max(line.ascent, metrics.fontBoundingBoxAscent);
+    line.descent = Math.max(line.descent, metrics.fontBoundingBoxDescent);
+  };
+  paragraphs.forEach(({ paragraph, marker, runs }, index) => {
+    indent = marker ? Math.max(1, paragraph.indent ?? 1) * LIST_INDENT : 0;
+    line.width = indent;
+    const first = fontOf(node, runs[0]?.span);
+    const baseHeight = node.lineHeight ?? first.size * 1.15;
+    if (marker) {
+      ctx.font = first.font;
+      const width = ctx.measureText(marker).width;
+      // 기호는 단계 칸(LIST_INDENT) 가운데에 둔다. 글자 조각과 같은 높이·기준선을 쓴다.
+      place({ text: marker, font: first.font, color: first.color, width, size: first.size, marker: true }, indent - LIST_INDENT + (LIST_INDENT - width) / 2, baseHeight, ctx.measureText('Hg'));
     }
-  }
-  if (line.pieces.length || lines.length === 0) { line.height ||= node.lineHeight ?? (node.fontSize ?? 18) * 1.15; push(); }
+    for (const run of runs) {
+      const style = fontOf(node, run.span);
+      ctx.font = style.font;
+      const metrics = ctx.measureText('Hg');
+      const height = node.lineHeight ?? style.size * 1.15;
+      const decoration = run.span?.textDecoration ?? node.textDecoration;
+      for (const token of casedText(run.text, run.span?.textCase ?? node.textCase).split(/(\s+)/).filter((part) => part.length > 0)) {
+        const width = ctx.measureText(token).width;
+        if (hasContent() && !/^\s+$/.test(token) && line.width + width > node.width + 0.5) push();
+        if (/^\s+$/.test(token) && !hasContent() && lines.length > 0) continue;
+        place({ text: token, font: style.font, color: style.color, width, size: style.size, ...(decoration ? { decoration } : {}) }, line.width, height, metrics);
+        line.width += width;
+      }
+    }
+    // 마지막 문단이 비어 있으면(글이 \n으로 끝나면) CSS처럼 줄을 더 만들지 않는다.
+    const last = index === paragraphs.length - 1;
+    if (!last || line.pieces.length || lines.length === 0) { line.height ||= baseHeight; push(); }
+  });
   ctx.restore();
   textCache.set(node, lines);
   return lines;
@@ -440,7 +462,7 @@ function drawText(state: DrawState, node: DesignNode): void {
   if (outline) {
     // 글꼴이 없으면 저장된 글리프 윤곽으로 그린다. 윤곽은 글자 상자 지역 좌표다.
     ctx.save();
-    ctx.fillStyle = primaryColor(node, '#17223a');
+    ctx.fillStyle = textColor(node);
     ctx.fill(new Path2D(outline));
     ctx.restore();
     return;
@@ -456,6 +478,12 @@ function drawText(state: DrawState, node: DesignNode): void {
       if (greek) { if (piece.text.trim()) { ctx.globalAlpha *= 0.35; ctx.fillRect(x + piece.x, top + line.height * 0.3, piece.width, line.height * 0.4); ctx.globalAlpha /= 0.35; } continue; }
       ctx.font = piece.font;
       ctx.fillText(piece.text, x + piece.x, baseline);
+      if (piece.decoration) {
+        // 밑줄은 기준선 조금 아래, 취소선은 소문자 높이 가운데. 두께는 글자 크기에 비례하되 1px보다 얇지 않게.
+        const thickness = Math.max(1, piece.size / 15);
+        const y = piece.decoration === 'underline' ? baseline + piece.size * 0.1 : baseline - piece.size * 0.3;
+        ctx.fillRect(x + piece.x, y, piece.width, thickness);
+      }
     }
   }
   ctx.restore();

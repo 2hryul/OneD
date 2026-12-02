@@ -66,6 +66,7 @@ export interface RestNode {
   minWidth?: number | null; maxWidth?: number | null; minHeight?: number | null; maxHeight?: number | null;
   constraints?: { horizontal?: string; vertical?: string };
   characters?: string; style?: RestTypeStyle; characterStyleOverrides?: number[]; styleOverrideTable?: Record<string, RestTypeStyle>;
+  lineTypes?: string[]; lineIndentations?: number[];
   fillGeometry?: RestPath[]; strokeGeometry?: RestPath[];
   componentId?: string; styles?: Record<string, string>;
 }
@@ -79,7 +80,7 @@ interface RestPaint {
 interface RestEffect { type: string; visible?: boolean; radius?: number; color?: RestColor; offset?: { x: number; y: number }; spread?: number }
 interface RestTypeStyle {
   fontFamily?: string; fontWeight?: number; italic?: boolean; fontSize?: number; textAlignHorizontal?: string; textAlignVertical?: string;
-  letterSpacing?: number; lineHeightPx?: number; lineHeightPercentFontSize?: number; lineHeightUnit?: string; textAutoResize?: string; textDecoration?: string; fills?: RestPaint[];
+  letterSpacing?: number; lineHeightPx?: number; lineHeightPercentFontSize?: number; lineHeightUnit?: string; textAutoResize?: string; textDecoration?: string; textCase?: string; fills?: RestPaint[];
 }
 interface RestComponentMeta { key?: string; name?: string; componentSetId?: string; remote?: boolean }
 interface RestStyleMeta { key: string; name: string; styleType: string }
@@ -90,20 +91,34 @@ export interface RestNodesResponse { name?: string; nodes: Record<string, RestNo
 export async function listFigmaFrames(link: FigmaLink, token: string, fetcher: Fetch = fetch): Promise<{ name: string; frames: FigFrameEntry[] }> {
   // 섹션 안 프레임까지 보려면 페이지 아래 두 단계가 필요하다(.fig 목록과 같게 섹션 대신 그 안의 프레임을 보여 준다).
   const file = await getJson<{ name: string; document: RestNode }>(fetcher, `/files/${encodeURIComponent(link.fileKey)}?depth=3`, token);
-  const frames: FigFrameEntry[] = [];
-  const add = (node: RestNode, page: string): void => {
-    const box = node.absoluteBoundingBox;
-    if (box && FRAME_LIKE.has(node.type)) frames.push({ id: node.id, name: node.name || node.id, page, width: Math.round(box.width), height: Math.round(box.height), type: node.type });
-  };
-  for (const page of file.document.children ?? []) {
-    for (const top of page.children ?? []) {
-      if (top.type === 'SECTION') (top.children ?? []).forEach((child) => add(child, page.name));
-      else add(top, page.name);
-    }
-  }
-  return { name: file.name, frames };
+  return { name: file.name, frames: (file.document.children ?? []).flatMap(pageFrames) };
 }
 const FRAME_LIKE = new Set(['FRAME', 'COMPONENT', 'COMPONENT_SET', 'INSTANCE', 'GROUP']);
+
+/** 페이지(CANVAS) 하나의 맨 위 프레임과 섹션 바로 아래 프레임. page 노드는 자식 두 단계까지 받아 와야 한다. */
+function pageFrames(page: RestNode): FigFrameEntry[] {
+  const frames: FigFrameEntry[] = [];
+  const add = (node: RestNode): void => {
+    const box = node.absoluteBoundingBox;
+    if (box && FRAME_LIKE.has(node.type)) frames.push({ id: node.id, name: node.name || node.id, page: page.name, width: Math.round(box.width), height: Math.round(box.height), type: node.type });
+  };
+  for (const top of page.children ?? []) {
+    if (top.type === 'SECTION') (top.children ?? []).forEach(add);
+    else add(top);
+  }
+  return frames;
+}
+
+/** 링크의 node-id가 프레임이 아니라 페이지일 때. 그 페이지의 프레임 목록을 담아 고르게 한다. */
+export class FigmaPageLinkError extends FigmaApiError {
+  readonly frames: FigFrameEntry[];
+  constructor(pageName: string, frames: FigFrameEntry[]) {
+    super(frames.length
+      ? `링크가 '${pageName}' 페이지를 가리킵니다. 가져올 프레임을 고르세요.`
+      : `링크가 '${pageName}' 페이지를 가리키는데, 페이지 맨 위에 프레임이 없습니다. 가져올 노드를 Figma에서 고르고 링크를 복사하세요.`, 400);
+    this.frames = frames;
+  }
+}
 
 export interface FetchProgress { (message: string): void }
 
@@ -114,6 +129,12 @@ export interface FetchProgress { (message: string): void }
 export async function fetchFigmaFrame(link: FigmaLink & { nodeId: string }, token: string, fetcher: Fetch = fetch, progress: FetchProgress = () => undefined): Promise<{ fig: FigDocument; fileName: string; missingImages: number }> {
   const key = encodeURIComponent(link.fileKey);
   const nodes = (ids: string[]): Promise<RestNodesResponse> => getJson<RestNodesResponse>(fetcher, `/files/${key}/nodes?ids=${ids.map(encodeURIComponent).join(',')}&geometry=paths`, token);
+  // 페이지 링크(node-id가 CANVAS)를 geometry까지 받으면 페이지 전체를 내려받게 되고, 크기 없는 루트로 들어온다.
+  // 자식 두 단계만 가볍게 먼저 받아 페이지면 프레임 목록을 돌려준다.
+  progress('링크 확인 중');
+  const probe = (await getJson<RestNodesResponse>(fetcher, `/files/${key}/nodes?ids=${encodeURIComponent(link.nodeId)}&depth=2`, token)).nodes[link.nodeId];
+  if (!probe) throw new FigmaApiError(`이 파일에 노드 ${link.nodeId}가 없습니다. 링크의 node-id를 확인하세요.`, 404);
+  if (probe.document.type === 'CANVAS') throw new FigmaPageLinkError(probe.document.name, pageFrames(probe.document));
   progress('프레임 읽는 중');
   const first = await nodes([link.nodeId]);
   if (!first.nodes[link.nodeId]) throw new FigmaApiError(`이 파일에 노드 ${link.nodeId}가 없습니다. 링크의 node-id를 확인하세요.`, 404);
@@ -410,10 +431,18 @@ function textFields(node: RestNode): Record<string, unknown> {
     ...(override.fontSize ? { fontSize: override.fontSize } : {}),
     ...(override.fontFamily || override.fontWeight || override.italic !== undefined ? { fontName: { family: override.fontFamily ?? style.fontFamily, style: fontStyle(override, style) } } : {}),
     ...(override.fills ? { fillPaints: override.fills.map(paint) } : {}),
-    ...(override.textDecoration && override.textDecoration !== 'NONE' ? { textDecoration: override.textDecoration } : {})
+    ...(override.textDecoration && override.textDecoration !== 'NONE' ? { textDecoration: override.textDecoration } : {}),
+    ...(override.textCase && override.textCase !== 'ORIGINAL' ? { textCase: override.textCase } : {})
+  }));
+  // REST의 lineTypes(NONE·UNORDERED·ORDERED)와 lineIndentations를 .fig와 같은 textData.lines 모양으로 바꾼다.
+  const lines = (node.lineTypes ?? []).map((type, index) => ({
+    lineType: type === 'UNORDERED' ? 'UNORDERED_LIST' : type === 'ORDERED' ? 'ORDERED_LIST' : 'PLAIN',
+    indentationLevel: node.lineIndentations?.[index] ?? 0
   }));
   return {
-    textData: { characters: node.characters ?? '', ...(ids.length ? { characterStyleIDs: ids, styleOverrideTable: table } : {}) },
+    textData: { characters: node.characters ?? '', ...(ids.length ? { characterStyleIDs: ids, styleOverrideTable: table } : {}), ...(lines.length ? { lines } : {}) },
+    ...(style.textCase && style.textCase !== 'ORIGINAL' ? { textCase: style.textCase } : {}),
+    ...(style.textDecoration && style.textDecoration !== 'NONE' ? { textDecoration: style.textDecoration } : {}),
     fontSize,
     fontName: { family: style.fontFamily ?? 'Inter', style: fontStyle(style) },
     ...(style.textAlignHorizontal ? { textAlignHorizontal: style.textAlignHorizontal } : {}),
