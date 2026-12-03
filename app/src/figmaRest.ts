@@ -31,6 +31,20 @@ export function parseFigmaLink(input: string): FigmaLink | null {
 }
 
 /** 사람이 고칠 수 있는 이유를 담은 API 오류. status 0은 네트워크 오류다. */
+/** 기다릴 시간(초)을 사람이 읽는 말로. 396317 → "약 4일 14시간", 90 → "1분 30초", 30 → "30초". */
+export function waitText(seconds: number): string {
+  const total = Math.ceil(seconds);
+  const days = Math.floor(total / 86_400);
+  const hours = Math.floor((total % 86_400) / 3_600);
+  const minutes = Math.floor((total % 3_600) / 60);
+  const rest = total % 60;
+  // 하루가 넘으면 분·초는 의미가 없어 일·시간만, 한 시간이 넘으면 시간·분만 쓴다.
+  if (days) return `약 ${days}일${hours ? ` ${hours}시간` : ''}`;
+  if (hours) return `약 ${hours}시간${minutes ? ` ${minutes}분` : ''}`;
+  if (minutes) return `${minutes}분${rest ? ` ${rest}초` : ''}`;
+  return `${rest}초`;
+}
+
 export class FigmaApiError extends Error {
   readonly status: number;
   constructor(message: string, status: number) { super(message); this.status = status; }
@@ -49,7 +63,7 @@ async function getJson<T>(fetcher: Fetch, path: string, token: string): Promise<
   if (response.status === 404) throw new FigmaApiError(`파일을 찾지 못했습니다. 링크가 맞는지 확인하세요.${detail ? ` (${detail})` : ''}`, 404);
   if (response.status === 429) {
     const wait = Number(response.headers.get('Retry-After'));
-    throw new FigmaApiError(`Figma 요청 한도를 넘었습니다. ${Number.isFinite(wait) && wait > 0 ? `${Math.ceil(wait)}초 뒤` : '잠시 뒤'} 다시 시도하세요.`, 429);
+    throw new FigmaApiError(`Figma 요청 한도를 넘었습니다. ${Number.isFinite(wait) && wait > 0 ? `${waitText(wait)} 뒤` : '잠시 뒤'} 다시 시도하세요.`, 429);
   }
   throw new FigmaApiError(`Figma API 오류 ${response.status}${detail ? ` - ${detail}` : ''}`, response.status);
 }
@@ -69,11 +83,14 @@ export interface RestNode {
   lineTypes?: string[]; lineIndentations?: number[];
   fillGeometry?: RestPath[]; strokeGeometry?: RestPath[];
   componentId?: string; styles?: Record<string, string>;
+  /** 프로토타입 연결. transitionNodeID는 예전 형식(클릭하면 그 화면으로)이다. */
+  interactions?: RestInteraction[]; transitionNodeID?: string | null;
 }
+interface RestInteraction { trigger?: { type?: string; timeout?: number } | null; actions?: Array<{ type?: string; destinationId?: string | null; navigation?: string; url?: string } | null> | null }
 interface RestPath { path: string; windingRule?: string }
 interface RestColor { r: number; g: number; b: number; a: number }
 interface RestPaint {
-  type: string; visible?: boolean; opacity?: number; color?: RestColor;
+  type: string; visible?: boolean; opacity?: number; color?: RestColor; boundVariables?: { color?: { id?: string } };
   gradientHandlePositions?: Array<{ x: number; y: number }>; gradientStops?: Array<{ position: number; color: RestColor }>;
   scaleMode?: string; imageRef?: string | null; imageTransform?: number[][]; filters?: Record<string, number>;
 }
@@ -231,15 +248,60 @@ const EFFECT_TYPE: Record<string, string> = { LAYER_BLUR: 'FOREGROUND_BLUR' };
 const WEIGHT_NAME: Record<number, string> = { 100: 'Thin', 200: 'ExtraLight', 300: 'Light', 400: 'Regular', 500: 'Medium', 600: 'SemiBold', 700: 'Bold', 800: 'ExtraBold', 900: 'Black' };
 const FILTER_KEYS: Record<string, string> = { exposure: 'exposure', contrast: 'contrast', saturation: 'vibrance', temperature: 'temperature', tint: 'tint', highlights: 'highlights', shadows: 'shadows' };
 
-interface AdaptContext { nodes: FigNode[]; adapted: Set<string>; styles: Map<string, FigNode>; styleMeta: Record<string, RestStyleMeta> }
+/** variables: 변수 id → 받은 응답 안에서 그 변수에 묶인 단색 칠의 가장 많은 색(변수 값 대신 쓴다). */
+interface AdaptContext { nodes: FigNode[]; adapted: Set<string>; styles: Map<string, FigNode>; styleMeta: Record<string, RestStyleMeta>; variables: Map<string, RestColor> }
 
 /**
  * REST 응답들을 kiwi 모양 문서로 바꾼다. 같은 노드가 여러 응답에 있으면 처음 것만 쓴다.
  * 위치는 노드마다 페이지 기준 행렬을 구한 뒤 kiwi 부모 기준으로 바꿔 담는다.
  */
+const colorKey = (color: RestColor): string => [color.r, color.g, color.b, color.a ?? 1].map((value) => Math.round(value * 255)).join(',');
+
+/**
+ * REST 노드 응답에는 변수 값이 없고(변수 API는 Enterprise 전용) 칠마다 저장된 색만 있다. 저장된 색은 보통 변수 값과 같지만
+ * 가끔 예전 값으로 남는다(new_test Confirm 제목: 변수 87:17에 묶인 칠 519개 중 518개가 남색, 1개만 흰색).
+ * 같은 변수에 묶인 단색 칠의 색을 세어 가장 많은 색을 그 변수의 값으로 본다. 1등이 둘 이상이면 고르지 않는다.
+ */
+function variableColors(entries: readonly RestNodeEntry[]): Map<string, RestColor> {
+  const votes = new Map<string, Map<string, { color: RestColor; count: number }>>();
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    for (const node of walkRest(entry.document)) {
+      if (seen.has(node.id)) continue;
+      seen.add(node.id);
+      for (const item of [...(node.fills ?? []), ...(node.strokes ?? [])]) {
+        const id = item.boundVariables?.color?.id;
+        if (item.type !== 'SOLID' || !id || !item.color) continue;
+        const tally = votes.get(id) ?? new Map<string, { color: RestColor; count: number }>();
+        const key = colorKey(item.color);
+        tally.set(key, { color: item.color, count: (tally.get(key)?.count ?? 0) + 1 });
+        votes.set(id, tally);
+      }
+    }
+  }
+  const result = new Map<string, RestColor>();
+  for (const [id, tally] of votes) {
+    const ranked = [...tally.values()].sort((a, b) => b.count - a.count);
+    if (ranked.length === 1 || ranked[0]!.count > ranked[1]!.count) result.set(id, ranked[0]!.color);
+  }
+  return result;
+}
+
+/** 변수에 묶인 단색 칠의 색이 그 변수의 다수 색과 다르면 다수 색으로 바꾸고, 가져오기 보고가 쓸 수 있게 노드에 남긴다. */
+function withVariableColor(context: AdaptContext, kiwi: Record<string, unknown>, item: RestPaint): RestPaint {
+  const id = item.boundVariables?.color?.id;
+  const value = id ? context.variables.get(id) : undefined;
+  if (item.type !== 'SOLID' || !id || !value || !item.color || colorKey(item.color) === colorKey(value)) return item;
+  const hex = (color: RestColor): string => `#${[color.r, color.g, color.b].map((part) => Math.round(part * 255).toString(16).padStart(2, '0')).join('')}`;
+  const fixes = (kiwi.restVariableFixes as Array<{ variable: string; from: string; to: string }> | undefined) ?? [];
+  fixes.push({ variable: id, from: hex(item.color), to: hex(value) });
+  kiwi.restVariableFixes = fixes;
+  return { ...item, color: { ...value } };
+}
+
 export function restToFig(responses: readonly RestNodesResponse[], images: Map<string, Uint8Array> = new Map()): FigDocument {
-  const context: AdaptContext = { nodes: [], adapted: new Set(), styles: new Map(), styleMeta: {} };
   const entries = responses.flatMap((response) => Object.values(response.nodes).filter((entry): entry is RestNodeEntry => Boolean(entry)));
+  const context: AdaptContext = { nodes: [], adapted: new Set(), styles: new Map(), styleMeta: {}, variables: variableColors(entries) };
   // 나중에 받은 컴포넌트 세트가 앞서 받은 노드(예: 링크한 variant)를 품고 있으면, 그 노드는 세트 안에서 한 번만 바꾼다.
   // 그래야 같은 노드가 두 번 들어가지 않고, variant가 세트에 속한다는 관계도 남는다.
   const nested = new Set(entries.flatMap((entry) => [...walkRest(entry.document)].slice(1).map((node) => node.id)));
@@ -323,16 +385,39 @@ function chooseWorld(child: RestNode, relative: Matrix, parentWorld: Matrix, coo
   return miss(viaParent) < miss(viaCoord) ? viaParent : viaCoord;
 }
 
+const REST_CONNECTION: Record<string, string> = { BACK: 'BACK', CLOSE: 'CLOSE', URL: 'URL', NODE: 'INTERNAL_NODE' };
+
+/** REST 프로토타입 연결을 kiwi prototypeInteractions 모양으로. 변환 규칙은 figPrototype 하나만 둔다. */
+function prototypeInteractions(node: RestNode): Array<Record<string, unknown>> {
+  const items = (node.interactions ?? []).flatMap((interaction) => {
+    if (!interaction?.trigger?.type) return [];
+    const actions = (interaction.actions ?? []).flatMap((action) => {
+      if (!action?.type) return [];
+      return [{
+        connectionType: REST_CONNECTION[action.type] ?? action.type,
+        ...(action.navigation ? { navigationType: action.navigation } : {}),
+        ...(action.destinationId ? { transitionNodeID: guidOf(action.destinationId) } : {}),
+        ...(action.url ? { connectionURL: action.url } : {})
+      }];
+    });
+    return [{ event: { interactionType: interaction.trigger.type, ...(interaction.trigger.timeout !== undefined ? { transitionTimeout: interaction.trigger.timeout } : {}) }, actions }];
+  });
+  if (!items.length && node.transitionNodeID) items.push({ event: { interactionType: 'ON_CLICK' }, actions: [{ connectionType: 'INTERNAL_NODE', navigationType: 'NAVIGATE', transitionNodeID: guidOf(node.transitionNodeID) }] });
+  return items;
+}
+
 function convert(context: AdaptContext, node: RestNode, parent: RestNode | null, width: number, height: number): FigNode {
   const kiwi: FigNode = { guid: guidOf(node.id), type: KIWI_TYPE[node.type] ?? node.type, name: node.name, size: { x: width, y: height } };
   const extra = kiwi as Record<string, unknown>;
   if (node.id.includes(';')) extra.pathId = node.id.slice(node.id.lastIndexOf(';') + 1);
   if (node.type === 'GROUP') Object.assign(extra, { resizeToFit: true, frameMaskDisabled: true });
   if (node.type === 'COMPONENT_SET') extra.isStateGroup = true;
+  const interactions = prototypeInteractions(node);
+  if (interactions.length) extra.prototypeInteractions = interactions;
   if (node.visible === false) kiwi.visible = false;
   if (node.opacity !== undefined && node.opacity < 1) kiwi.opacity = node.opacity;
-  if (node.fills) kiwi.fillPaints = node.fills.map(paint);
-  if (node.strokes) kiwi.strokePaints = node.strokes.map(paint);
+  if (node.fills) kiwi.fillPaints = node.fills.map((item) => paint(withVariableColor(context, extra, item)));
+  if (node.strokes) kiwi.strokePaints = node.strokes.map((item) => paint(withVariableColor(context, extra, item)));
   if (node.strokeWeight !== undefined) kiwi.strokeWeight = node.strokeWeight;
   if (node.strokeAlign) kiwi.strokeAlign = node.strokeAlign as FigNode['strokeAlign'];
   if (node.strokeDashes?.length) extra.dashPattern = node.strokeDashes;

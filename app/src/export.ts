@@ -356,6 +356,47 @@ function screenApiProps(api: ScreenApi): Array<{ name: string; type: string }> {
   ];
 }
 
+/** 화면이 연결을 처리하는 prop을 쓰는지. 컴포넌트 안 연결은 이 prop을 바깥으로 열고, 쓰는 쪽이 자기 prop을 넘긴다. */
+type LinkFlags = Pick<ScreenApi, 'navigate' | 'overlay' | 'back'>;
+const NO_LINKS: LinkFlags = { navigate: false, overlay: false, back: false };
+
+function flagOf(action: InteractionAction): Partial<LinkFlags> {
+  if (action.type === 'navigate') return { navigate: true };
+  if (action.type === 'back') return { back: true };
+  if (action.type === 'open-overlay' || action.type === 'toggle-overlay' || action.type === 'close-overlay') return { overlay: true };
+  return {};
+}
+
+/**
+ * 컴포넌트(세트면 모든 variant)의 메인과 그 안 중첩 컴포넌트가 가진 클릭 연결의 종류. 화면을 그리기 전에 알아야
+ * 인스턴스 한 줄에 onNavigate 등을 넘길 수 있으므로 렌더와 상관없이 메인 트리를 훑어 정한다.
+ */
+function linkFlags(state: ExportState, componentId: string, seen = new Set<string>()): LinkFlags {
+  const component = state.doc.components[componentId];
+  if (!component) return NO_LINKS;
+  const key = component.setId ?? component.id;
+  const cached = state.linkFlags.get(key);
+  if (cached) return cached;
+  if (seen.has(key)) return NO_LINKS;
+  seen.add(key);
+  const flags = { ...NO_LINKS };
+  const members = component.setId ? Object.values(state.doc.components).filter((item) => item.setId === component.setId) : [component];
+  for (const member of members) {
+    const main = mainOf(state.doc, member);
+    if (!main) continue;
+    for (const node of walkPage(main.page, [main.node.id])) {
+      const action = node.id === main.node.id ? undefined : clickAction(node);
+      if (action) Object.assign(flags, flagOf(action));
+      if (node.id !== main.node.id && node.componentId && node.componentId !== componentId) {
+        const inner = linkFlags(state, node.componentId, seen);
+        flags.navigate ||= inner.navigate; flags.overlay ||= inner.overlay; flags.back ||= inner.back;
+      }
+    }
+  }
+  state.linkFlags.set(key, flags);
+  return flags;
+}
+
 /** 누르면 일어나는 프로토타입 동작. 마우스 올리기·시간 지남 연결은 코드로 내지 않는다. */
 function clickAction(node: DesignNode): InteractionAction | undefined {
   return node.interactions?.find((item) => item.trigger === 'click')?.action;
@@ -376,7 +417,7 @@ function frameName(context: RenderContext, id: string | undefined): string {
 /** 연결의 클릭 처리 속성. a 요소의 URL 연결은 href가 된다. 쓴 화면 prop을 api에 표시한다. */
 function clickAttrs(context: RenderContext, node: DesignNode, tag: string): string[] {
   const action = clickAction(node);
-  const api = context.api;
+  const api = context.api ?? context.links;
   if (!action || !api) return [];
   switch (action.type) {
     case 'navigate':
@@ -424,6 +465,8 @@ function controlProps(context: RenderContext, node: DesignNode): { value: string
  * illustrations는 SVG 파일 하나로 낼 일러스트 도형 id, generated는 그렇게 만든 파일(도형 id → assets 안 파일 이름과 내용)이다.
  */
 interface ExportState {
+  /** 컴포넌트(세트) id → 그 안 클릭 연결 종류. */
+  linkFlags: Map<string, LinkFlags>;
   doc: DesignDocument; plans: Map<string, ComponentPlan>; names: Set<string>; classes: Set<string>; rules: CssRule[]; vars: TokenVars;
   images: Map<string, string>; assets: Set<string>; missing: Set<string>; assetFile: (assetId: string) => string; hasAsset: (assetId: string) => boolean; usesId: boolean;
   flow: { margins: ReadonlyMap<string, FlowMargin>; inferred: ReadonlySet<string>; zIndex: ReadonlyMap<string, number>; gutters: ReadonlySet<string>; wrappers?: ReadonlySet<string>; overlays?: ReadonlySet<string> };
@@ -536,6 +579,8 @@ interface RenderContext {
   disabledProp?: string;
   /** 화면 렌더에서만 있다. 프로토타입 연결과 입력란이 쓰는 화면 prop을 모은다. */
   api?: ScreenApi;
+  /** 컴포넌트 렌더에서만 있다. 컴포넌트 안 연결이 쓰는 prop(onNavigate 등)만 모은다(입력란은 화면처럼 제어하지 않는다). */
+  links?: ScreenApi;
   /** 루트 요소에 더 붙일 속성(합친 variant의 data-* 속성). */
   rootAttrs: string[];
   rootTag?: string;
@@ -633,7 +678,7 @@ function illustrationElement(node: DesignNode, context: RenderContext): Element 
 
 /** 도형에 맞는 HTML 요소. input 이름 컨테이너를 만나면 그 안의 첫 텍스트를 입력창으로 예약한다. */
 function elementOf(node: DesignNode, phrasing: boolean, context: RenderContext): Element {
-  const linked = context.api && node.id !== context.rootId ? clickRole(node) : undefined;
+  const linked = (context.api ?? context.links) && node.id !== context.rootId ? clickRole(node) : undefined;
   if (linked) node = { ...node, role: linked };
   if (node.type === 'text') return textOf(node, phrasing, context);
   if (node.path || node.type === 'vector') return { tag: 'svg', attrs: [], reset: {}, phrasing: true };
@@ -1152,7 +1197,8 @@ function renderRoot(state: ExportState, page: Page, root: DesignNode, blockName:
     field,
     choice: options.member ? planChoice(page, root, options.member.name, variant) : undefined,
     classes, owner: options.owner, rootAttrs: options.rootAttrs ?? [], toggled: new Set(), disabledProp: options.disabledProp,
-    api: options.screenProps ? { navigate: false, overlay: false, back: false, controls: [], names: new Set([...options.screenProps, ...LOCAL_NAMES, 'onNavigate', 'open', 'onOpenChange', 'onBack']) } : undefined
+    api: options.screenProps ? { navigate: false, overlay: false, back: false, controls: [], names: new Set([...options.screenProps, ...LOCAL_NAMES, 'onNavigate', 'open', 'onOpenChange', 'onBack']) } : undefined,
+    links: options.member ? { navigate: false, overlay: false, back: false, controls: [], names: new Set() } : undefined
   };
   const body = renderNode(root, null, 2, context);
   return { body, usesId: context.usesId, rules: context.rules.map((rule) => ({ ...rule, owner: options.owner.name })), rootTag: context.rootTag, api: context.api };
@@ -1191,7 +1237,10 @@ function componentCode(state: ExportState, plan: ComponentPlan): string[] {
     ...[...plan.componentProps.values()].map((item) => `  ${item.prop}?: ${item.type === 'boolean' ? 'boolean' : 'string'};`),
     ...[...plan.textProps.values()].map((prop) => `  ${prop}?: string;`)
   ];
-  const names = planPropNames(plan);
+  // 메인(과 중첩 컴포넌트) 안 연결이 쓰는 prop. 쓰는 화면이 자기 onNavigate 등을 넘긴다.
+  const linkProps = screenApiProps({ ...linkFlags(state, plan.members[0]!.id), controls: [], names: new Set() });
+  props.push(...linkProps.map((item) => `  ${item.name}?: ${item.type};`));
+  const names = [...planPropNames(plan), ...linkProps.map((item) => item.name)];
   const lines = propsInterface(plan.name, names, props);
   const groups = plan.members.length > 1 ? variantGroups(state, plan) : null;
   const only = groups?.length === 1 ? groups[0]!.rendered : null;
@@ -1441,6 +1490,14 @@ function usage(context: RenderContext, node: DesignNode, parent: DesignNode | nu
   if (typeof style.height === 'number' && main?.node.layout) context.rules.push({ selector: `.${className}`, style: { height: 'auto', minHeight: round(main.node.height) }, media: NARROW_MEDIA });
   // 인스턴스에 건 연결은 컴포넌트 루트로 넘어가는 클릭 처리 속성이 된다(컴포넌트가 나머지 속성을 루트에 펼친다).
   const attrs = [`className="${className}"`, ...(listItem ? ['role="listitem"'] : []), ...clickAttrs(context, node, plan.rootTag ?? 'div')];
+  // 컴포넌트 안에 연결이 있으면 이 화면(또는 바깥 컴포넌트)의 연결 처리 prop을 넘겨 준다.
+  const inner = linkFlags(state, node.componentId!);
+  const outer = context.api ?? context.links;
+  if (outer) {
+    if (inner.navigate) { outer.navigate = true; attrs.push('onNavigate={onNavigate}'); }
+    if (inner.overlay) { outer.overlay = true; attrs.push('open={open}', 'onOpenChange={onOpenChange}'); }
+    if (inner.back) { outer.back = true; attrs.push('onBack={onBack}'); }
+  }
   for (const item of plan.variantProps) {
     const value = component.variant?.[item.key];
     // 인스턴스의 Hover·Pressed 같은 상태는 마우스가 정하므로 넘기지 않는다. Disabled만 prop이다.
@@ -1477,7 +1534,7 @@ export function exportTsx(doc: DesignDocument, pageId: string, selectedId: strin
   const page = doc.pages.find((item) => item.id === pageId);
   const root = page?.objects[selectedId];
   if (!page || !root) throw new Error('Select a node to export');
-  const state: ExportState = { doc, plans: new Map(), names: new Set(), classes: new Set(), rules: [], vars: tokenVars(doc), images: new Map(), assets: new Set(), missing: new Set(), assetFile: options.assetFile ?? ((id) => id), hasAsset: options.hasAsset ?? (() => true), usesId: false, flow: { margins: new Map(), inferred: new Set(), zIndex: new Map(), gutters: new Set() }, illustrations: new Set(), generated: new Map(), assetNames: new Map(), nodeClasses: new Map(), rootId: selectedId };
+  const state: ExportState = { doc, plans: new Map(), names: new Set(), classes: new Set(), rules: [], vars: tokenVars(doc), images: new Map(), assets: new Set(), missing: new Set(), assetFile: options.assetFile ?? ((id) => id), hasAsset: options.hasAsset ?? (() => true), usesId: false, flow: { margins: new Map(), inferred: new Set(), zIndex: new Map(), gutters: new Set() }, illustrations: new Set(), generated: new Map(), assetNames: new Map(), nodeClasses: new Map(), rootId: selectedId, linkFlags: new Map() };
   const componentId = root.componentId ?? (root.componentSet ? Object.values(doc.components).find((item) => item.setId === root.id)?.id : undefined);
   if (componentId && (root.mainInstance || root.componentSet)) {
     const plan = ensurePlan(state, componentId);

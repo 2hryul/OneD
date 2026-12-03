@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { FigmaApiError, FigmaPageLinkError, fetchFigmaFrame, listFigmaFrames, parseFigmaLink, readFigmaToken, restToFig, writeFigmaToken, type RestNode, type RestNodesResponse } from '../src/figmaRest';
-import { importFigNode } from '../src/figmaImport';
+import { FigmaApiError, FigmaPageLinkError, fetchFigmaFrame, listFigmaFrames, parseFigmaLink, readFigmaToken, restToFig, waitText, writeFigmaToken, type RestNode, type RestNodesResponse } from '../src/figmaRest';
+import { importFigNode, importFigNodes, withLinkedScreens } from '../src/figmaImport';
 import { diffImport } from '../src/importDiff';
-import type { DesignNode } from '../src/model';
+import { parseDocument, type DesignNode } from '../src/model';
 
 const at = (x: number, y: number): number[][] => [[1, 0, x], [0, 1, y]];
 const solid = (r: number, g: number, b: number) => ({ type: 'SOLID', color: { r, g, b, a: 1 } });
@@ -253,6 +253,64 @@ describe('Figma REST requests', () => {
     const node = document.pages[0]!.objects['1:2/1:3']!;
     expect(node).toMatchObject({ textCase: 'upper', paragraphs: [{}, { list: 'bullet', indent: 1 }, { list: 'number', indent: 1 }], spans: [{ start: 9, end: 11, textDecoration: 'underline' }] });
     expect(node.fills[0]).toMatchObject({ color: '#000000', opacity: 0.6 });
+  });
+
+  it('imports prototype links between screens brought in together and reports the rest', () => {
+    const frame = (id: string, name: string, x: number, children: RestNode[] = []): RestNodesResponse => ({
+      nodes: { [id]: { document: { id, name, type: 'FRAME', relativeTransform: at(x, 40), size: { x: 400, y: 300 }, absoluteBoundingBox: { x, y: 40, width: 400, height: 300 }, fills: [solid(1, 1, 1)], children } } }
+    });
+    const button = (id: string, x: number, interactions: RestNode['interactions'], extra: Partial<RestNode> = {}): RestNode =>
+      ({ id, name: `Button ${id}`, type: 'RECTANGLE', relativeTransform: at(20, 20 + x), size: { x: 120, y: 40 }, absoluteBoundingBox: { x: 120, y: 60 + x, width: 120, height: 40 }, fills: [solid(0, 0, 1)], interactions, ...extra });
+    const home = frame('1:2', 'Home', 100, [
+      button('1:3', 0, [{ trigger: { type: 'ON_CLICK' }, actions: [{ type: 'NODE', destinationId: '1:10', navigation: 'NAVIGATE' }] }]),
+      button('1:4', 50, [{ trigger: { type: 'ON_CLICK' }, actions: [{ type: 'NODE', destinationId: '1:20', navigation: 'OVERLAY' }] }]),
+      button('1:5', 100, [{ trigger: { type: 'ON_HOVER' }, actions: [{ type: 'NODE', destinationId: '1:3', navigation: 'CHANGE_TO' }] }, { trigger: { type: 'ON_CLICK' }, actions: [{ type: 'URL', url: 'https://example.com/help' }] }]),
+      button('1:6', 150, [], { transitionNodeID: '1:10' })
+    ]);
+    const detail = frame('1:10', 'Detail', 1600, [button('1:11', 0, [{ trigger: { type: 'AFTER_TIMEOUT', timeout: 2 }, actions: [{ type: 'BACK' }] }])]);
+    const sheet = frame('1:20', 'Sheet', 3100);
+    const fig = restToFig([home, detail, sheet]);
+    const { document, report } = importFigNodes(fig, ['1:2', '1:10'], { fontAvailable: () => true });
+    const objects = document.pages[0]!.objects;
+    // 첫 화면은 원점, 둘째 화면은 Figma 캔버스에서의 거리(1500)만큼 떨어진다.
+    expect([objects['1:2']!.x, objects['1:10']!.x]).toEqual([0, 1500]);
+    expect(document.name).toBe('Home 외 1개');
+    expect(objects['1:2/1:3']!.interactions).toEqual([{ trigger: 'click', action: { type: 'navigate', destination: '1:10' } }]);
+    expect(objects['1:2/1:6']!.interactions).toEqual([{ trigger: 'click', action: { type: 'navigate', destination: '1:10' } }]);
+    expect(objects['1:2/1:5']!.interactions).toEqual([{ trigger: 'click', action: { type: 'open-url', url: 'https://example.com/help' } }]);
+    expect(objects['1:10/1:11']!.interactions).toEqual([{ trigger: 'after-delay', delay: 2000, action: { type: 'back' } }]);
+    // 가져오지 않은 화면(Sheet)으로 가는 연결은 버리고, 옮기지 않는 variant 상태 바꿈과 함께 보고한다.
+    expect(objects['1:2/1:4']!.interactions).toBeUndefined();
+    expect(report.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: 'prototype-destination', detail: expect.stringContaining("'Sheet'(1:20)") }),
+      expect.objectContaining({ kind: 'prototype-skipped', detail: expect.stringContaining('variant 상태 바꿈') })
+    ]));
+    expect(parseDocument(JSON.stringify(document))).toEqual(document);
+    // 연결된 화면 찾기: Home에서 Detail·Sheet로, Detail에서는 더 가는 곳이 없다(뒤로는 목적지가 없다).
+    expect(withLinkedScreens(fig, ['1:2'])).toEqual(['1:2', '1:10', '1:20']);
+    expect(withLinkedScreens(fig, ['1:10'])).toEqual(['1:10']);
+    // 목적지 화면도 가져오면 오버레이 연결이 남는다.
+    const all = importFigNodes(fig, ['1:2', '1:10', '1:20'], { fontAvailable: () => true }).document.pages[0]!.objects;
+    expect(all['1:2/1:4']!.interactions).toEqual([{ trigger: 'click', action: { type: 'open-overlay', destination: '1:20', position: 'center', closeOnOutside: true, background: false } }]);
+  });
+
+  it('says how long to wait after a rate limit in days, hours and minutes', () => {
+    expect([waitText(30), waitText(90), waitText(3_660), waitText(396_317), waitText(86_400)]).toEqual(['30초', '1분 30초', '약 1시간 1분', '약 4일 14시간', '약 1일']);
+  });
+
+  it('uses the majority color of a variable when one REST paint kept a stale color', () => {
+    const bound = (r: number, g: number, b: number) => ({ ...solid(r, g, b), boundVariables: { color: { id: 'VariableID:87:17' } } });
+    const text = (id: string, fill: ReturnType<typeof bound>): RestNode => ({ id, name: `Text ${id}`, type: 'TEXT', characters: 'Hi', relativeTransform: at(10, 10), size: { x: 40, y: 20 }, absoluteBoundingBox: { x: 10, y: 10, width: 40, height: 20 }, fills: [fill], style: { fontFamily: 'Inter', fontSize: 14 } });
+    const navy = bound(0.09, 0.17, 0.27);
+    const response: RestNodesResponse = { nodes: { '1:2': { document: { id: '1:2', name: 'Screen', type: 'FRAME', relativeTransform: at(0, 0), size: { x: 400, y: 300 }, absoluteBoundingBox: { x: 0, y: 0, width: 400, height: 300 }, fills: [], children: [text('1:3', navy), text('1:4', navy), text('1:5', bound(1, 1, 1))] } } } };
+    const { document, report } = importFigNode(restToFig([response]), '1:2', { fontAvailable: () => true });
+    const color = (id: string) => (document.pages[0]!.objects[id]!.fills[0] as { color: string }).color;
+    expect([color('1:2/1:3'), color('1:2/1:5')]).toEqual(['#172b45', '#172b45']);
+    expect(report.issues).toEqual([expect.objectContaining({ nodeId: '1:2/1:5', kind: 'variable-color-mismatch', detail: expect.stringContaining('#ffffff') })]);
+    // 1등이 갈리면(남색 1, 흰색 1) 고르지 않고 저장된 색을 둔다.
+    const tie: RestNodesResponse = { nodes: { '1:2': { document: { ...response.nodes['1:2']!.document, children: [text('1:3', navy), text('1:5', bound(1, 1, 1))] } } } };
+    const tied = importFigNode(restToFig([tie]), '1:2', { fontAvailable: () => true }).document.pages[0]!.objects;
+    expect((tied['1:2/1:5']!.fills[0] as { color: string }).color).toBe('#ffffff');
   });
 
   it('refuses to import a page as the root frame', () => {

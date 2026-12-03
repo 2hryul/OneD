@@ -29,7 +29,7 @@ import type { PluginHost, PluginInfo } from './pluginApi';
 import { LayersPanel, PagesPanel, PropertiesPanel, type DropPosition } from './panels';
 import { exportTsx, MANIFEST_PATH, type ExportManifest } from './export';
 import { deltaExport, diffImport, mergeRevision, pageWith, type ChangeKind, type ImportDiff } from './importDiff';
-import { figmaNodeId, importFigFile, importFigNode, listFigFrames, listFigTopNodes, readFigFile, type FigFrameEntry, type FigImportResult, type ImportReport } from './figmaImport';
+import { figmaNodeId, importFigNode, importFigNodes, listFigFrames, listFigTopNodes, readFigFile, withLinkedScreens, type FigFrameEntry, type FigImportResult, type ImportReport } from './figmaImport';
 import type { FigDocument } from 'openfig-core';
 import { base64ToBytes, bytesToBase64, contentId, getAssets, putAssets, readImageSize, referencedAssets, sniffImageMime, type AssetRecord } from './assets';
 import { ImportReportModal } from './report';
@@ -40,7 +40,8 @@ import { addComponentProp, propOwner, removeComponentProp, setInstanceProp, upda
 import { applyToken, combineAsVariants, createComponent, createInstance, detachInstance, resetOverrides, switchVariant } from './components';
 import { autosaver, type Startup } from './storage';
 import { PrototypeLinks, PrototypePanel } from './prototypePanels';
-import { startScreen } from './prototype';
+import { screenOf, screensOf, startScreen } from './prototype';
+import { exportApp } from './exportApp';
 import { Viewer } from './viewer';
 import { useCollab } from './useCollab';
 import { CommentPins, CommentsPanel, PresenceBar, RemoteCursors, ShareModal } from './collabPanels';
@@ -203,6 +204,8 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
   const [figListIsNodes, setFigListIsNodes] = useState(false);
   const figDocRef = useRef<FigDocument | null>(null);
   const [figInput, setFigInput] = useState('');
+  // 고른 화면의 프로토타입 연결이 가리키는 화면도 함께 가져올지. 연결은 목적지 화면이 문서에 있어야 성립한다.
+  const [figLinked, setFigLinked] = useState(true);
   const [importing, setImporting] = useState(false);
   const [notice, setNotice] = useState(startup.notice ?? '프레임 또는 요소를 선택해 편집하세요.');
   const [spaceHeld, setSpaceHeld] = useState(false);
@@ -270,6 +273,26 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
       .catch((error: unknown) => setNotice(error instanceof Error ? error.message : '[codeAssets] 그림 읽기 실패'));
     return () => { cancelled = true; };
   }, [exportedAssets]);
+
+  /**
+   * 이 페이지의 화면을 모두 내보내고, 프로토타입 연결대로 화면이 바뀌는 App.tsx·main.tsx·index.html을 함께 zip으로.
+   * 그림은 화면마다 그 화면 폴더의 assets/에 넣는다(화면 코드가 ./assets/를 import한다). 저장소에 없는 그림은 빈 자리로 낸다.
+   */
+  const downloadAppZip = async (): Promise<void> => {
+    try {
+      // 시작 화면은 지금 고른 도형이 속한 화면이다.
+      const start = selected ? screenOf(page, selected.id) ?? undefined : undefined;
+      const draft = exportApp(doc, page.id, { assetFile }, start);
+      const ids = [...new Set(draft.screens.flatMap((screen) => screen.assets))];
+      const records = new Map((ids.length ? await getAssets(ids) : []).map((record) => [record.id, record]));
+      const app = exportApp(doc, page.id, { assetFile, hasAsset: (assetId) => records.has(assetId) }, start);
+      const files: ZipEntry[] = app.files.map((file) => ({ path: file.path, data: file.data }));
+      for (const screen of app.screens) for (const id of screen.assets) { const record = records.get(id); if (record) files.push({ path: `screens/${screen.dir}/assets/${screen.assetFiles[id] ?? assetFile(id)}`, data: record.bytes }); }
+      downloadBlob(`${app.name}.zip`, new Blob([createZip(files)], { type: 'application/zip' }));
+      const missing = ids.filter((id) => !records.has(id)).length;
+      setNotice(`앱 zip을 받았습니다(화면 ${app.screens.length}개, 시작 '${app.start}', 파일 ${files.length}개).${app.duplicates.length ? ` 이름이 같은 화면(${app.duplicates.join(', ')})은 연결이 첫 화면으로 갑니다.` : ''}${missing ? ` 그림 ${missing}개는 저장소에 없어 빈 자리로 냈습니다.` : ''}`);
+    } catch (error) { setNotice(`앱 내보내기 실패: ${message(error)}`); }
+  };
 
   /** 프로젝트에 넣을 형태로 나눈 파일(화면, components/, tokens.css)과 그림을 zip 하나로. 저장소에 없는 그림은 빈 자리로 내고 알린다. */
   const downloadCodeZip = (delta = false): void => {
@@ -1165,12 +1188,15 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
 
   const importPendingFig = async (): Promise<void> => {
     if (!pendingFig) return;
-    const id = figmaNodeId(figInput);
-    if (!id) { setNotice('Figma 링크의 node-id 또는 779:23219 형식의 ID를 입력하세요.'); return; }
+    // 쉼표로 여러 화면을 고를 수 있다(링크 하나 또는 1:2, 3:4 형식).
+    const ids = [...new Set(figInput.split(',').map((part) => figmaNodeId(part.trim())).filter((item): item is string => Boolean(item)))];
+    if (!ids.length) { setNotice('Figma 링크의 node-id 또는 779:23219 형식의 ID를 입력하세요. 여러 화면은 쉼표로 구분합니다.'); return; }
     setImporting(true);
     try {
-      const imported = figDocRef.current ? importFigNode(figDocRef.current, id) : importFigFile(new Uint8Array(await pendingFig.arrayBuffer()), id);
-      await finishImport(imported, id);
+      const fig = figDocRef.current ?? readFigFile(new Uint8Array(await pendingFig.arrayBuffer()));
+      const roots = figLinked ? withLinkedScreens(fig, ids) : ids;
+      const imported = roots.length > 1 ? importFigNodes(fig, roots) : importFigNode(fig, roots[0]!);
+      await finishImport(imported, roots[0]!, roots.length);
       closeFigImport();
     } catch (error) { setNotice(`가져오기 실패: ${message(error)}`); }
     finally { setImporting(false); }
@@ -1180,9 +1206,10 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
    * 가져온 프레임을 문서에 넣는다(.fig와 Figma 링크가 함께 쓴다).
    * 지금 문서에 같은 프레임이 있으면 수정본이다. 바로 덮지 않고 비교 창에서 바뀐 요소를 보여 주고 반영할지 고르게 한다.
    */
-  const finishImport = async (imported: FigImportResult, id: string): Promise<void> => {
+  const finishImport = async (imported: FigImportResult, id: string, screens = 1): Promise<void> => {
     const first = imported.document.pages[0]!;
-    const current = pageWith(docRef.current, id);
+    // 수정본 비교는 프레임 하나를 다시 가져올 때만 한다. 여러 화면을 함께 가져오면 문서를 새로 연다.
+    const current = screens === 1 ? pageWith(docRef.current, id) : null;
     const diff = current ? diffImport(current, first, id) : null;
     if (current && diff) {
       setPendingDiff({ diff, imported, id });
@@ -1194,7 +1221,8 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
     await storeAssets(imported.assets);
     setImportReport(imported.report);
     edit((current) => replaceDocument(current, imported.document)); setPageId(first.id); setSelectedIds([id]); fitCanvas(first);
-    setNotice(`${imported.report.imported}개 요소 · 인스턴스 ${imported.report.expandedInstances}개 · override ${imported.report.appliedOverrides}개 적용/${imported.report.unappliedOverrides}개 미적용 · 도형 ${imported.report.approximatedShapes}개 근사`);
+    const links = walkPage(first).reduce((count, node) => count + (node.interactions?.length ?? 0), 0);
+    setNotice(`${screens > 1 ? `화면 ${screens}개 · ` : ''}${links ? `연결 ${links}개 · ` : ''}${imported.report.imported}개 요소 · 인스턴스 ${imported.report.expandedInstances}개 · override ${imported.report.appliedOverrides}개 적용/${imported.report.unappliedOverrides}개 미적용 · 도형 ${imported.report.approximatedShapes}개 근사`);
   };
 
   /** Figma 링크로 받은 프레임을 가져온다. 공유 파일 위에서는 .fig 열기처럼 공유 파일을 닫고 로컬 문서로 연다. */
@@ -1328,14 +1356,14 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
       <footer className="statusbar"><span>{notice}{recovery.length ? <button className="recovery-link" onClick={downloadRecovery}>복구본 다운로드{recovery.length > 1 ? ` (${recovery.length}개)` : ''}</button> : null}</span><button className="renderer-toggle" title="렌더러 바꾸기: 자동(보이는 도형 3,000개 초과 시 Canvas) → DOM → Canvas" onClick={cycleRenderer}>{useCanvas ? 'Canvas' : 'DOM'}{rendererPref === 'auto' ? ' (자동)' : ''}</button> <span>{shapeCount} layers · {selected ? selected.name : liveSelection.length > 1 ? `${liveSelection.length}개 선택` : '선택 없음'}</span></footer>
 
       {linkOpen ? <FigmaLinkModal onImport={importFromLink} onClose={() => setLinkOpen(false)} /> : null}
-      {pendingFig ? <div className="modal-backdrop"><section className="import-modal"><header><strong>Figma 프레임 가져오기</strong><button aria-label="닫기" onClick={closeFigImport}>×</button></header><p>{pendingFig.name}</p>{figListIsNodes ? <p className="import-notice" role="status">이 파일의 페이지 맨 위에는 프레임이 없습니다. {figFrames.length ? '아래 목록에서 맨 위 도형을 고르거나 ' : ''}가져올 노드의 Figma 링크나 node-id(예: 1:2)를 입력하세요.</p> : null}{figFrames.length ? <label className="field full"><span>{figListIsNodes ? `페이지 맨 위 도형 (${figFrames.length}개)` : `파일 안의 프레임 (${figFrames.length}개)`}</span><select value={figFrames.some((frame) => frame.id === figmaNodeId(figInput)) ? figmaNodeId(figInput)! : ''} onChange={(event) => setFigInput(event.target.value)}><option value="">{figListIsNodes ? '도형 고르기' : '프레임 고르기'}</option>{[...new Set(figFrames.map((frame) => frame.page))].map((pageName) => <optgroup key={pageName} label={pageName}>{figFrames.filter((frame) => frame.page === pageName).map((frame) => <option key={frame.id} value={frame.id}>{frame.name} · {figListIsNodes ? `${frame.type} · ` : ''}{frame.width}×{frame.height}{figListIsNodes ? ` · ${frame.id}` : ''}</option>)}</optgroup>)}</select></label> : null}<label className="field full"><span>또는 Figma 링크·node-id</span><input autoFocus placeholder="https://www.figma.com/design/...?node-id=779-23219" value={figInput} onChange={(event) => setFigInput(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void importPendingFig(); }} /></label><small>현재 프레임의 노드와 참조 컴포넌트를 로컬에서 읽습니다. 이미지·그라디언트·일부 벡터와 override의 표현은 아직 근사치입니다.</small><footer><button onClick={closeFigImport}>취소</button><button className="primary" disabled={importing} onClick={() => void importPendingFig()}>{importing ? '가져오는 중…' : '가져오기'}</button></footer></section></div> : null}
+      {pendingFig ? <div className="modal-backdrop"><section className="import-modal"><header><strong>Figma 프레임 가져오기</strong><button aria-label="닫기" onClick={closeFigImport}>×</button></header><p>{pendingFig.name}</p>{figListIsNodes ? <p className="import-notice" role="status">이 파일의 페이지 맨 위에는 프레임이 없습니다. {figFrames.length ? '아래 목록에서 맨 위 도형을 고르거나 ' : ''}가져올 노드의 Figma 링크나 node-id(예: 1:2)를 입력하세요.</p> : null}{figFrames.length ? <label className="field full"><span>{figListIsNodes ? `페이지 맨 위 도형 (${figFrames.length}개)` : `파일 안의 프레임 (${figFrames.length}개)`}</span><select value={figFrames.some((frame) => frame.id === figmaNodeId(figInput)) ? figmaNodeId(figInput)! : ''} onChange={(event) => setFigInput(event.target.value)}><option value="">{figListIsNodes ? '도형 고르기' : '프레임 고르기'}</option>{[...new Set(figFrames.map((frame) => frame.page))].map((pageName) => <optgroup key={pageName} label={pageName}>{figFrames.filter((frame) => frame.page === pageName).map((frame) => <option key={frame.id} value={frame.id}>{frame.name} · {figListIsNodes ? `${frame.type} · ` : ''}{frame.width}×{frame.height}{figListIsNodes ? ` · ${frame.id}` : ''}</option>)}</optgroup>)}</select></label> : null}<label className="field full"><span>또는 Figma 링크·node-id</span><input autoFocus placeholder="https://www.figma.com/design/...?node-id=779-23219" value={figInput} onChange={(event) => setFigInput(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void importPendingFig(); }} /></label><label className="field full check"><input type="checkbox" checked={figLinked} onChange={(event) => setFigLinked(event.target.checked)} /><span>연결된 화면 함께 가져오기 (버튼의 프로토타입 연결이 가리키는 화면)</span></label><small>여러 화면은 node-id를 쉼표로 구분합니다(1:2, 3:4). 현재 프레임의 노드와 참조 컴포넌트를 로컬에서 읽습니다. 이미지·그라디언트·일부 벡터와 override의 표현은 아직 근사치입니다.</small><footer><button onClick={closeFigImport}>취소</button><button className="primary" disabled={importing} onClick={() => void importPendingFig()}>{importing ? '가져오는 중…' : '가져오기'}</button></footer></section></div> : null}
       {pendingDiff ? <DiffDialog entry={pendingDiff} onSelect={(id) => { if (page.objects[id]) setSelectedIds([id]); }} onApply={() => void applyImport(pendingDiff)} onSkip={() => { setPendingDiff(null); setNotice('수정본을 반영하지 않았습니다. 문서는 그대로입니다.'); }} /> : null}
 
       {importReport ? <ImportReportModal report={importReport} onClose={() => setImportReport(null)} onDownload={() => download('import-report.json', JSON.stringify(importReport, null, 2), 'application/json')} /> : null}
 
       {codeOpen && exported ? <div className="modal-backdrop" onPointerDown={() => setCodeOpen(false)}><section className="code-modal" onPointerDown={(event) => event.stopPropagation()}><header><div><strong>{exported.name}.tsx · {exported.cssFile}</strong><span>선택한 요소의 React/TypeScript 초안과 CSS. 태그는 레이어 이름으로, 토큰은 CSS 변수로 나옵니다.</span></div><button aria-label="닫기" onClick={() => setCodeOpen(false)}>×</button></header>
         <div className="code-tabs" role="tablist">{(['tsx', 'css'] as const).map((tab) => <button key={tab} role="tab" aria-selected={codeTab === tab} className={codeTab === tab ? 'active' : ''} onClick={() => setCodeTab(tab)}>{tab === 'tsx' ? `${exported.name}.tsx` : exported.cssFile}</button>)}</div>
-        <pre><code>{codeTab === 'tsx' ? exported.code : exported.css}</code></pre><footer><button onClick={() => void navigator.clipboard.writeText(codeTab === 'tsx' ? exported.code : exported.css).then(() => setNotice(`${codeTab === 'tsx' ? 'TSX' : 'CSS'}를 복사했습니다.`))}>{codeTab === 'tsx' ? 'TSX' : 'CSS'} 복사</button><button onClick={() => { download(`${exported.name}.tsx`, exported.code, 'text/plain'); download(exported.cssFile, exported.css, 'text/css'); }}>TSX·CSS 다운로드</button>{codeDelta ? <button onClick={() => downloadCodeZip(true)} title="지난번에 받은 zip과 견주어 바뀐 파일만 담습니다">변경분 zip ({codeDelta.files.length - 1 + codeDelta.assets.length}개 파일)</button> : null}<button className="primary" onClick={() => downloadCodeZip()}>zip 받기{exported.assets.length ? ` (그림 ${exported.assets.length}개 포함)` : ''}</button></footer></section></div> : null}
+        <pre><code>{codeTab === 'tsx' ? exported.code : exported.css}</code></pre><footer><button onClick={() => void navigator.clipboard.writeText(codeTab === 'tsx' ? exported.code : exported.css).then(() => setNotice(`${codeTab === 'tsx' ? 'TSX' : 'CSS'}를 복사했습니다.`))}>{codeTab === 'tsx' ? 'TSX' : 'CSS'} 복사</button><button onClick={() => { download(`${exported.name}.tsx`, exported.code, 'text/plain'); download(exported.cssFile, exported.css, 'text/css'); }}>TSX·CSS 다운로드</button>{codeDelta ? <button onClick={() => downloadCodeZip(true)} title="지난번에 받은 zip과 견주어 바뀐 파일만 담습니다">변경분 zip ({codeDelta.files.length - 1 + codeDelta.assets.length}개 파일)</button> : null}<button onClick={() => void downloadAppZip()} title="이 페이지의 화면을 모두 내보내고 프로토타입 연결대로 화면이 바뀌는 App.tsx를 함께 담습니다">앱 zip (화면 {screensOf(page).length}개)</button><button className="primary" onClick={() => downloadCodeZip()}>zip 받기{exported.assets.length ? ` (그림 ${exported.assets.length}개 포함)` : ''}</button></footer></section></div> : null}
     </div>
   );
 }

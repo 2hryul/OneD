@@ -570,6 +570,34 @@ describe('states and prototype links', () => {
     expect(screen).toMatch(/<Button className="home__button" onClick=\{\(event\) => \{ event\.preventDefault\(\); onNavigate\?\.\("Login"\); \}\} \/>/);
     for (const file of files.filter((item) => item.path.endsWith('.tsx'))) compiles(file.data);
   });
+
+  it('exports links inside components and forwards onNavigate through nested instances to the screen', () => {
+    let doc: DesignDocument = { version: 5, name: 'Links', components: {}, tokens: {}, pages: [{ id: PAGE, name: 'Page 1', children: [], objects: {} }] };
+    const click = (action: NonNullable<NodeInput['interactions']>[number]['action']): NonNullable<NodeInput['interactions']> => [{ trigger: 'click', action }];
+    doc = add(doc, { id: 'login', type: 'frame', name: 'Login', parentId: null, x: 2000, y: 0, width: 400, height: 300, fills: solid('#ffffff') });
+    // 메인 안 글자에 걸린 연결: Nav 컴포넌트(이동·URL), 그 Nav를 품은 Bar 컴포넌트.
+    doc = add(doc, { id: 'nav', type: 'frame', name: 'Nav', parentId: null, x: 0, y: 600, width: 300, height: 40, fills: [] });
+    doc = add(doc, { id: 'go', type: 'text', name: 'Go', parentId: 'nav', x: 0, y: 600, width: 60, height: 24, fills: solid('#111111'), text: 'Go', fontSize: 16, interactions: click({ type: 'navigate', destination: 'login' }) });
+    doc = add(doc, { id: 'help', type: 'text', name: 'Help', parentId: 'nav', x: 100, y: 600, width: 60, height: 24, fills: solid('#111111'), text: 'Help', fontSize: 16, interactions: click({ type: 'open-url', url: 'https://example.com/help' }) });
+    doc = apply(doc, createComponent(doc, PAGE, 'nav', 'c-nav'));
+    doc = add(doc, { id: 'bar', type: 'frame', name: 'Bar', parentId: null, x: 0, y: 800, width: 400, height: 60, fills: [] });
+    doc = apply(doc, createInstance(doc, PAGE, 'c-nav', { parentId: 'bar', x: 10, y: 810 }, (() => { let n = 0; return () => `bar-nav-${n++}`; })()).tx);
+    doc = apply(doc, createComponent(doc, PAGE, 'bar', 'c-bar'));
+    doc = add(doc, { id: 'home', type: 'frame', name: 'Home', parentId: null, x: 0, y: 0, width: 400, height: 300, fills: solid('#ffffff') });
+    doc = apply(doc, createInstance(doc, PAGE, 'c-bar', { parentId: 'home', x: 0, y: 0 }, (() => { let n = 0; return () => `home-bar-${n++}`; })()).tx);
+    const { files } = exportTsx(doc, PAGE, 'home');
+    const file = (name: string): string => files.find((item) => item.path.endsWith(`${name}.tsx`))!.data as string;
+    // Nav는 자기 안 연결을 그대로 내고 onNavigate prop을 연다. URL은 prop 없이 링크가 된다.
+    expect(file('Nav')).toMatch(/onNavigate\?: \(screen: string\) => void;/);
+    expect(file('Nav')).toContain('onNavigate?.("Login")');
+    expect(file('Nav')).toContain('href="https://example.com/help"');
+    // Bar는 안의 Nav에 자기 onNavigate를 넘기고, 화면은 Bar에 넘긴다.
+    expect(file('Bar')).toMatch(/<Nav [^>]*onNavigate=\{onNavigate\}/);
+    expect(file('Bar')).toMatch(/onNavigate\?: \(screen: string\) => void;/);
+    expect(file('Home')).toMatch(/<Bar [^>]*onNavigate=\{onNavigate\}/);
+    expect(file('Home')).toMatch(/onNavigate\?: \(screen: string\) => void;/);
+    for (const item of files.filter((entry) => entry.path.endsWith('.tsx'))) compiles(item.data);
+  });
 });
 
 describe('names and one-line text', () => {

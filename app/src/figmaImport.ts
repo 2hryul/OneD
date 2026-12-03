@@ -9,6 +9,7 @@ import { vectorNetworkPaths } from './vectorNetwork.ts';
 import { figConstraints, figItem, figLayout } from './figLayout.ts';
 import { applyProps, collectProps, componentPropsOf, instanceValues, nodePropRefs, scopeOf, type FigPropAssignment, type PropScope, type PropValues } from './figProps.ts';
 import { ancestorModes, boundVariables, variableIndex, variableToken, withModes, withVariableColors, type ModeMap, type VariableIndex } from './figVariables.ts';
+import { destinationOf, figInteractions } from './figPrototype.ts';
 
 export type { ImportIssue } from './figStyles.ts';
 
@@ -169,28 +170,132 @@ function placeBox(world: Matrix, width: number, height: number): { x: number; y:
  * 위치는 부모부터 Figma 행렬을 곱해 누적하므로 회전된 부모 안의 자식도 제자리에 놓인다.
  */
 export function importFigNode(fig: FigDocument, rootId: string, options: FigImportOptions = {}): FigImportResult {
-  const root = fig.nodeMap.get(rootId);
-  if (!root) throw new Error(`Figma 노드 ${rootId}를 찾지 못했습니다.`);
-  // 페이지(CANVAS)는 크기가 없다. REST 변환은 크기를 0으로 채우므로 size만 보면 통과해 0.01px 루트가 된다.
-  const rootSize = figSize(root);
-  if (!rootSize || (rootSize.x === 0 && rootSize.y === 0) || root.type === 'CANVAS') throw new Error('크기가 없는 노드는 가져올 수 없습니다. 프레임을 선택하세요.');
+  return importFigNodes(fig, [rootId], options);
+}
+
+/**
+ * 프레임 여러 개를 한 문서의 한 페이지로 가져온다. 첫 화면은 원점에, 나머지는 Figma 캔버스에서 첫 화면과의 거리를 유지한다.
+ * 프로토타입 연결은 목적지가 이번에 가져온 화면일 때만 남긴다(다른 화면을 가리키는 연결은 눌러도 갈 곳이 없다).
+ */
+export function importFigNodes(fig: FigDocument, rootIds: readonly string[], options: FigImportOptions = {}): FigImportResult {
+  const roots = [...new Set(rootIds)].map((rootId) => {
+    const root = fig.nodeMap.get(rootId);
+    if (!root) throw new Error(`Figma 노드 ${rootId}를 찾지 못했습니다.`);
+    // 페이지(CANVAS)는 크기가 없다. REST 변환은 크기를 0으로 채우므로 size만 보면 통과해 0.01px 루트가 된다.
+    const rootSize = figSize(root);
+    if (!rootSize || (rootSize.x === 0 && rootSize.y === 0) || root.type === 'CANVAS') throw new Error('크기가 없는 노드는 가져올 수 없습니다. 프레임을 선택하세요.');
+    return { id: rootId, node: root };
+  });
+  if (!roots.length) throw new Error('가져올 프레임을 하나 이상 고르세요.');
   const state = createState(fig, options);
-  const rootWorld = linearPart(figMatrix(root));
-  walk(state, { source: root, id: rootId, parentId: null, world: rootWorld, isRoot: true, symbolTrail: new Set(), overrides: [], modes: ancestorModes(fig, root) });
+  const origin = canvasOrigin(fig, roots[0]!.node);
+  for (const { id, node } of roots) {
+    const start = state.nodes.length;
+    walk(state, { source: node, id, parentId: null, world: linearPart(figMatrix(node)), isRoot: true, symbolTrail: new Set(), overrides: [], modes: ancestorModes(fig, node) });
+    // walk는 루트를 원점에 둔다. 둘째 화면부터 캔버스에서의 거리만큼 옮긴다.
+    const at = canvasOrigin(fig, node);
+    const dx = Math.round((at.x - origin.x) * 100) / 100 || 0;
+    const dy = Math.round((at.y - origin.y) * 100) / 100 || 0;
+    if (dx || dy) for (const item of state.nodes.slice(start)) { item.x += dx; item.y += dy; }
+  }
   finishOverrideReport(state);
   // walk가 부모를 먼저 방문하므로 형제 순서가 Figma 레이어 순서(아래에서 위)와 같다.
   const frameNodes = state.nodes;
   const mains = importMains(state);
+  const screens = new Set(roots.map((root) => root.id));
+  resolveDestinations(state, [...frameNodes, ...mains.nodes], screens);
   const components = linkInstances(state, [...frameNodes, ...mains.nodes], mains);
   const pages = [pageFromNodes('page-1', 'Page 1', frameNodes), ...(mains.nodes.length ? [pageFromNodes(COMPONENTS_PAGE, 'Components', mains.nodes)] : [])];
   state.report.linkedInstances = markImportedOverrides(pages);
   state.report.components = Object.keys(components).length;
   state.report.tokens = state.tokens.size;
+  const first = roots[0]!;
+  const name = roots.length === 1 ? `${first.node.name || 'Figma frame'} (${first.id})` : `${first.node.name || 'Figma frame'} 외 ${roots.length - 1}개`;
   return {
-    document: { version: 5, components, tokens: Object.fromEntries(state.tokens), name: `${root.name || 'Figma frame'} (${rootId})`, pages },
+    document: { version: 5, components, tokens: Object.fromEntries(state.tokens), name, pages },
     assets: [...state.sink.assets.values()],
     report: state.report
   };
+}
+
+/**
+ * 고른 화면들과, 그 화면들의 연결(이동·오버레이)이 가리키는 화면을 차례로 더한 목록. 컴포넌트 안 버튼의 연결도 따라간다.
+ * 목적지가 캔버스·섹션 바로 아래 프레임(화면)이 아니면 더하지 않는다(가져오기가 목적지를 화면으로만 잇는다).
+ */
+export function withLinkedScreens(fig: FigDocument, rootIds: readonly string[]): string[] {
+  const result = [...new Set(rootIds)];
+  const queue = [...result];
+  const seenSymbols = new Set<string>();
+  // REST 응답처럼 페이지 없이 프레임만 받은 경우에는 부모가 없는 노드가 화면이다.
+  const isScreen = (node: FigNode | undefined): boolean => {
+    if (!node || node.type === 'SYMBOL' || node.type === 'CANVAS' || !figSize(node)) return false;
+    const parent = parentOf(fig, node);
+    return !parent || parent.type === 'CANVAS' || parent.type === 'SECTION';
+  };
+  const destinations = (node: FigNode, out: Set<string>): void => {
+    for (const interaction of figInteractions(node).interactions) {
+      const destination = destinationOf(interaction.action);
+      if (destination) out.add(destination);
+    }
+    const symbol = node.type === 'INSTANCE' ? node.symbolData?.symbolID as Guid | undefined : undefined;
+    if (symbol && !seenSymbols.has(guidId(symbol))) {
+      seenSymbols.add(guidId(symbol));
+      const main = fig.nodeMap.get(guidId(symbol));
+      if (main) destinations(main, out);
+    }
+    for (const child of childrenOf(fig, nodeId(node))) destinations(child, out);
+  };
+  while (queue.length) {
+    const root = fig.nodeMap.get(queue.shift()!);
+    if (!root) continue;
+    const found = new Set<string>();
+    destinations(root, found);
+    for (const id of found) {
+      if (result.includes(id) || !isScreen(fig.nodeMap.get(id))) continue;
+      result.push(id);
+      queue.push(id);
+    }
+  }
+  return result;
+}
+
+/** 노드 원점의 캔버스 좌표. 섹션 안 프레임은 섹션 위치를 더한다. */
+function canvasOrigin(fig: FigDocument, node: FigNode): { x: number; y: number } {
+  let matrix = figMatrix(node);
+  for (let parent = parentOf(fig, node); parent && parent.type !== 'CANVAS' && parent.type !== 'DOCUMENT'; parent = parentOf(fig, parent)) matrix = multiply(figMatrix(parent), matrix);
+  return { x: matrix[4], y: matrix[5] };
+}
+
+function parentOf(fig: FigDocument, node: FigNode): FigNode | undefined {
+  const guid = node.parentIndex?.guid as Guid | undefined;
+  return guid ? fig.nodeMap.get(guidId(guid)) : undefined;
+}
+
+/**
+ * 연결의 목적지가 가져온 화면이 아니면 그 연결을 지우고 보고한다. 옮기지 못한 연결(variant 상태 바꿈 등)도 종류별로 묶어 보고한다.
+ */
+function resolveDestinations(state: WalkState, nodes: NodeInput[], screens: ReadonlySet<string>): void {
+  const missing = new Map<string, { count: number; node: NodeInput }>();
+  for (const node of nodes) {
+    if (!node.interactions?.length) continue;
+    const kept = node.interactions.filter((interaction) => {
+      const destination = destinationOf(interaction.action);
+      if (!destination || screens.has(destination)) return true;
+      const entry = missing.get(destination) ?? { count: 0, node };
+      entry.count++;
+      missing.set(destination, entry);
+      return false;
+    });
+    if (kept.length) node.interactions = kept;
+    else delete node.interactions;
+  }
+  for (const [destination, { count, node }] of missing) {
+    const target = state.fig.nodeMap.get(destination);
+    state.report.issues.push({ nodeId: node.id, name: node.name, kind: 'prototype-destination', detail: `연결 ${count}개의 목적지 '${target?.name ?? destination}'(${destination})가 가져온 화면에 없음. 그 화면도 함께 가져오면 연결된다` });
+  }
+  for (const [reason, { count, nodeId, name }] of state.prototypeSkipped) {
+    state.report.issues.push({ nodeId, name, kind: 'prototype-skipped', detail: `${reason} 연결 ${count}개는 옮기지 않음` });
+  }
 }
 
 const COMPONENTS_PAGE = 'components';
@@ -303,6 +408,8 @@ interface WalkState {
   overrides: FigOverride[];
   applied: Set<string>;
   hiddenTargets: Set<string>;
+  /** 옮기지 못한 프로토타입 연결: 이유 → 개수와 처음 만난 노드. */
+  prototypeSkipped: Map<string, { count: number; nodeId: string; name: string }>;
 }
 
 /**
@@ -317,7 +424,7 @@ interface WalkInput { source: FigNode; id: string; parentId: string | null; worl
 function createState(fig: FigDocument, options: FigImportOptions): WalkState {
   const report: ImportReport = { imported: 0, expandedInstances: 0, unresolvedInstances: 0, approximatedShapes: 0, appliedOverrides: 0, unappliedOverrides: 0, issues: [], components: 0, linkedInstances: 0, tokens: 0 };
   const styles = new Map(fig.nodes.filter((node) => node.styleType === 'FILL' && typeof node.key === 'string').map((node) => [node.key as string, node]));
-  return { fig, sink: { fig, assets: new Map(), issues: report.issues, fontAvailable: options.fontAvailable ?? fontAvailable }, nodes: [], report, overrides: [], applied: new Set(), hiddenTargets: new Set(), instanceSymbols: new Map(), styles, tokens: new Map() };
+  return { fig, sink: { fig, assets: new Map(), issues: report.issues, fontAvailable: options.fontAvailable ?? fontAvailable }, nodes: [], report, overrides: [], applied: new Set(), hiddenTargets: new Set(), instanceSymbols: new Map(), styles, tokens: new Map(), prototypeSkipped: new Map() };
 }
 
 /**
@@ -350,6 +457,16 @@ function walk(state: WalkState, input: WalkInput): void {
   const shaped = instance ? ({ ...instance.rootPatch, ...effective } as FigNode) : effective;
   const world = input.isRoot ? input.world : multiply(input.world, figMatrix(shaped));
   const converted = convertNode(state, resolveColors(state, shaped, modes), id, input.parentId, world, input.parentLayout, modes, input.scope);
+  for (const fix of (shaped as { restVariableFixes?: Array<{ variable: string; from: string; to: string }> }).restVariableFixes ?? []) {
+    state.report.issues.push({ nodeId: id, name: source.name || source.type, kind: 'variable-color-mismatch', detail: `변수 ${fix.variable}에 묶인 색 ${fix.from}이 같은 변수의 다른 칠과 달라 응답 안 다수 색 ${fix.to}로 맞춤(REST는 변수 값을 주지 않음)` });
+  }
+  const links = figInteractions(shaped);
+  if (links.interactions.length) converted.interactions = links.interactions;
+  for (const reason of links.skipped) {
+    const entry = state.prototypeSkipped.get(reason) ?? { count: 0, nodeId: id, name: source.name || source.type };
+    entry.count++;
+    state.prototypeSkipped.set(reason, entry);
+  }
   state.nodes.push(converted);
   state.report.imported++;
   // 불리언 연산 등 벡터로 바꾼 노드의 자식(피연산자)은 이미 경로에 들어 있으므로 따로 가져오지 않는다.
