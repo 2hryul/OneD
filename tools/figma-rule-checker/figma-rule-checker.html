@@ -1,0 +1,681 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Figma 규칙 검사기</title>
+<style>
+  /* 폐쇄망에서 쓰므로 외부 CSS·글꼴을 불러오지 않는다. */
+  :root { --bg: #f6f7f9; --panel: #fff; --line: #e2e5ea; --text: #1d2330; --muted: #677084; --accent: #3557d4;
+    --fail: #c62828; --fail-bg: #fdecec; --warn: #a15c00; --warn-bg: #fff4e0; --review: #5b3fc4; --review-bg: #f0ecff; --pass: #1f7a3f; --pass-bg: #e7f6ec; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 'Segoe UI', 'Malgun Gothic', system-ui, sans-serif; }
+  header { padding: 20px 28px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  h1 { margin: 0 0 4px; font-size: 20px; }
+  h2 { margin: 0 0 12px; font-size: 16px; }
+  .sub { color: var(--muted); font-size: 13px; }
+  main { max-width: 1280px; margin: 0 auto; padding: 20px 28px 60px; display: grid; gap: 18px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px; }
+  .drop { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; border: 2px dashed #c5cbd6; border-radius: 10px; padding: 18px; }
+  .drop.over { border-color: var(--accent); background: #eef2ff; }
+  button, .button { appearance: none; border: 1px solid #c5cbd6; background: #fff; color: var(--text); border-radius: 7px; padding: 8px 14px; font: inherit; cursor: pointer; }
+  button.primary, .button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  input[type=file] { display: none; }
+  .verdict { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+  .badge { display: inline-block; border-radius: 999px; padding: 2px 10px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+  .badge.big { font-size: 16px; padding: 6px 16px; }
+  .FAIL, .b-fail { background: var(--fail-bg); color: var(--fail); }
+  .WARN, .b-warn { background: var(--warn-bg); color: var(--warn); }
+  .REVIEW, .b-review { background: var(--review-bg); color: var(--review); }
+  .PASS, .b-pass { background: var(--pass-bg); color: var(--pass); }
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px; }
+  .card { border: 1px solid var(--line); border-radius: 9px; padding: 12px; cursor: pointer; background: #fff; }
+  .card.active { outline: 2px solid var(--accent); }
+  .card h3 { margin: 0 0 6px; font-size: 13px; }
+  .counts { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+  .filters { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
+  .filters label { display: flex; gap: 4px; align-items: center; font-size: 13px; }
+  .filters input[type=search] { border: 1px solid #c5cbd6; border-radius: 7px; padding: 7px 10px; font: inherit; min-width: 220px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; vertical-align: top; padding: 7px 8px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 600; background: #fafbfc; position: sticky; top: 0; }
+  td.mono, .mono { font-family: Consolas, 'Cascadia Mono', monospace; font-size: 12px; }
+  td.path { color: var(--muted); max-width: 320px; }
+  .memo { width: 100%; min-width: 140px; border: 1px solid #c5cbd6; border-radius: 6px; padding: 4px 6px; font: inherit; font-size: 12px; }
+  .table-wrap { max-height: 560px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
+  .checklist { display: grid; gap: 10px; }
+  .check-item { display: grid; grid-template-columns: 24px 70px 1fr 1fr; gap: 8px; align-items: start; }
+  .empty { color: var(--muted); padding: 14px; text-align: center; }
+  details summary { cursor: pointer; font-weight: 600; }
+  ul.files { margin: 8px 0 0; padding-left: 18px; font-size: 13px; }
+  .note { font-size: 12px; color: var(--muted); }
+  .hidden { display: none !important; }
+  tr.muted td { color: #a0a7b5; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Figma → React 변환 규칙 검사기</h1>
+  <div class="sub">Figma REST JSON(<span class="mono">GET /files/:key/nodes</span> 결과) 폴더를 고르면 규칙 6개를 JSON 필드·이름 정규식·레이어 구조 비교로 판정합니다. 파일은 이 PC 밖으로 나가지 않습니다.</div>
+</header>
+<main>
+  <section class="panel">
+    <div class="drop" id="drop">
+      <label class="button primary" for="folder">소스 폴더 선택</label>
+      <input type="file" id="folder" webkitdirectory directory multiple>
+      <label class="button" for="files">JSON 파일 선택</label>
+      <input type="file" id="files" accept=".json,application/json" multiple>
+      <span class="sub">또는 폴더·파일을 여기에 끌어 놓으세요. 예: <span class="mono">test\new_test\metadata</span></span>
+      <span class="sub" id="status"></span>
+    </div>
+  </section>
+
+  <section class="panel hidden" id="summary">
+    <div class="verdict">
+      <h2 style="margin:0">전체 판정</h2>
+      <span class="badge big" id="overall"></span>
+      <span class="sub" id="overall-why"></span>
+      <span style="flex:1"></span>
+      <button class="primary" id="download">판정 결과 md 내려받기</button>
+    </div>
+    <p class="sub" id="scope"></p>
+    <div class="cards" id="cards"></div>
+  </section>
+
+  <section class="panel hidden" id="targets">
+    <div class="filters" style="margin-bottom:8px">
+      <h2 style="margin:0">검사 범위</h2>
+      <span class="sub" id="target-count"></span>
+      <span style="flex:1"></span>
+      <button id="target-all">모두 포함</button><button id="target-none">모두 제외</button>
+    </div>
+    <p class="sub">캔버스·섹션 바로 아래 노드(화면, 설명 보드, 컴포넌트 세트 등)가 검사 단위입니다. 변환 대상이 아닌 설명·리뷰 보드는 체크를 풀어 빼세요. 뺀 대상은 md에 "제외"로 남습니다. 다른 파일에서 이미 검사한 같은 노드는 "중복"으로 한 번만 셉니다.</p>
+    <div class="table-wrap" style="max-height:320px">
+      <table>
+        <thead><tr><th>포함</th><th>파일</th><th>대상</th><th>종류</th><th>노드</th><th>FAIL · WARN · REVIEW</th></tr></thead>
+        <tbody id="target-rows"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel hidden" id="findings">
+    <h2>판정 항목</h2>
+    <div class="filters">
+      <label><input type="checkbox" data-level="FAIL" checked> <span class="badge FAIL">FAIL 필수 위반</span></label>
+      <label><input type="checkbox" data-level="WARN" checked> <span class="badge WARN">WARN 권고 위반</span></label>
+      <label><input type="checkbox" data-level="REVIEW" checked> <span class="badge REVIEW">REVIEW 사람 판단</span></label>
+      <input type="search" id="search" placeholder="노드 이름·id·파일·내용 검색">
+      <span class="sub" id="shown"></span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>등급</th><th>규칙</th><th>파일</th><th>노드</th><th>경로</th><th>내용</th><th>사람 확인</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel hidden" id="review">
+    <h2>사람 검토 체크리스트</h2>
+    <p class="sub">스크립트가 판정할 수 없는 항목입니다. 확인한 항목에 체크하고 근거를 메모하면 md에 그대로 들어갑니다. 체크와 REVIEW 확인이 모두 끝나야 "통과"가 됩니다.</p>
+    <div class="checklist" id="checklist"></div>
+  </section>
+
+  <section class="panel hidden" id="filelist">
+    <details>
+      <summary id="file-summary">읽은 파일</summary>
+      <ul class="files" id="file-items"></ul>
+    </details>
+    <p class="note">판정 한계: Detach 표시는 REST JSON에 없어 이름·구조 지문이 모두 바뀐 사본은 찾지 못합니다. 이름의 "의미"와 배치의 "의도"는 사람 검토 항목으로 남깁니다.</p>
+  </section>
+</main>
+
+<script id="engine">
+/*
+ * 규칙 엔진. 화면 코드와 분리된 순수 함수라 Node에서도 불러 시험한다(module.exports).
+ * 입력: [{ name, text }] (파일 이름과 내용), 출력: 판정 결과 객체.
+ */
+(function (global) {
+  'use strict';
+
+  const RULES = [
+    { id: 'R1', title: '레이아웃은 Auto Layout', why: '좌표 배치는 flex/grid 코드로 바꿀 수 없음' },
+    { id: 'R2', title: '컴포넌트는 인스턴스로 사용', why: 'Detach되면 코드 컴포넌트와 연결이 끊김' },
+    { id: 'R3', title: '색·글꼴·간격은 Variables/Styles', why: '토큰이 없으면 하드코딩 스타일이 됨' },
+    { id: 'R4', title: '레이어·컴포넌트 이름 규칙', why: 'Figma 이름 ↔ 코드 이름 대응표를 만들 수 없음' },
+    { id: 'R5', title: '상태는 Variant로 정의', why: 'props(disabled, size 등)로 바꿀 수 없음' },
+    { id: 'R6', title: '숨김·빈 레이어 정리', why: '정리본 JSON에 쓸모없는 요소가 섞임' }
+  ];
+
+  /** 규칙마다 스크립트가 판정할 수 없어 사람이 확인할 항목. */
+  const CHECKLIST = {
+    R1: ['화면 루트·모달 바탕·배지처럼 좌표 배치가 의도된 것인지', 'Figma에서 프레임 폭을 바꿔도 배치가 깨지지 않는지(반응형 동작)'],
+    R2: ['이름과 구조를 모두 고친 Detach 사본이 없는지(스크립트가 찾지 못함)', 'REVIEW로 나온 반복 구조를 컴포넌트로 만들어야 하는지, 데이터 목록이라 그대로 둘지'],
+    R3: ['토큰 이름이 용도에 맞는지(예: color/primary, 값 이름 #1A73E8 아님)', '그라디언트·이미지·반투명 칠이 토큰 대상에서 빠져도 되는지'],
+    R4: ['레이어·컴포넌트 이름이 실제 역할과 맞는지', 'Figma 이름 ↔ 코드 컴포넌트 이름 대응표가 확정됐는지'],
+    R5: ['variant 속성 이름·값이 코드 props(variant, state, size 등)와 대응하는지', '필요한 상태(Disabled, Error 등)가 빠진 세트가 없는지'],
+    R6: ['숨김 레이어가 프로토타입·조건부 표시에 쓰이는지', 'WARN으로 나온 숨김·빈 레이어를 지워도 되는지']
+  };
+
+  const DEFAULT_NAME = /^(frame|group|rectangle|ellipse|vector|line|polygon|star|text|union|subtract|intersect|exclude|image|component|instance|section|auto layout)( \d+)*$/i;
+  const STATE_WORD = /(^|[^a-z])(disabled|hover|pressed|focus|focused|active|selected|error|loading|on|off)(?![a-z])/i;
+  const CONTAINER = new Set(['FRAME', 'GROUP', 'COMPONENT', 'COMPONENT_SET', 'INSTANCE', 'SECTION']);
+  const SPACING_KEYS = ['itemSpacing', 'counterAxisSpacing', 'paddingLeft', 'paddingTop', 'paddingRight', 'paddingBottom'];
+  const RADIUS_KEYS = ['cornerRadius', 'rectangleCornerRadii', 'topLeftRadius', 'topRightRadius', 'bottomLeftRadius', 'bottomRightRadius'];
+  const TEXT_KEYS = ['fontSize', 'fontFamily', 'fontWeight', 'lineHeight', 'fontStyle'];
+
+  /** 구조 지문. 루트 자신의 종류는 빼서 Detach된 프레임(FRAME)과 컴포넌트(COMPONENT)가 같은 값이 되게 한다. */
+  function fingerprint(node, isRoot) {
+    const kids = (node.children || []).map((child) => fingerprint(child, false)).join(',');
+    const self = isRoot ? `ROOT:${node.layoutMode || 'NONE'}` : `${node.type === 'COMPONENT' ? 'FRAME' : node.type}:${node.layoutMode || ''}`;
+    return `${self}[${kids}]`;
+  }
+
+  function countNodes(node) {
+    return 1 + (node.children || []).reduce((sum, child) => sum + countNodes(child), 0);
+  }
+
+  function sizeOf(node) {
+    const box = node.absoluteBoundingBox;
+    return box ? { w: box.width, h: box.height } : null;
+  }
+
+  function bound(node, key) {
+    return Boolean(node.boundVariables && node.boundVariables[key]);
+  }
+
+  /** 파일 내용을 해석해 Figma REST 문서 목록으로. nodes 맵이 없으면 대상 아님. */
+  function readFile(file) {
+    let data;
+    try { data = JSON.parse(file.text); } catch (error) { return { status: 'error', reason: `JSON 해석 실패: ${error.message}` }; }
+    if (!data || typeof data !== 'object' || !data.nodes || typeof data.nodes !== 'object') return { status: 'skip', reason: 'nodes 맵이 없음(Figma REST nodes 응답 아님)' };
+    const docs = Object.values(data.nodes).filter((entry) => entry && entry.document).map((entry) => ({ document: entry.document, components: entry.components || {} }));
+    if (!docs.length) return { status: 'skip', reason: 'document가 없음' };
+    return { status: 'ok', docs };
+  }
+
+  /** 모든 문서에서 컴포넌트 정의를 모은다(세트 이름, 구조 지문, 크기). */
+  function collectComponents(docs) {
+    const byId = new Map();
+    const known = new Set();
+    const visit = (node, parent) => {
+      if (node.type === 'COMPONENT') {
+        const inSet = Boolean(parent && parent.type === 'COMPONENT_SET');
+        byId.set(node.id, { node, inSet, setName: inSet ? parent.name : node.name, print: fingerprint(node, true), size: sizeOf(node), nodes: countNodes(node) });
+      }
+      (node.children || []).forEach((child) => visit(child, node));
+    };
+    for (const doc of docs) {
+      visit(doc.document, null);
+      Object.keys(doc.components).forEach((id) => known.add(id));
+    }
+    return { byId, known, names: new Set([...byId.values()].map((item) => item.setName)) };
+  }
+
+  function makeFinding(rule, level, ctx, node, detail) {
+    return { rule, level, file: ctx.file, target: ctx.target, id: node.id, name: node.name, path: ctx.path.join(' › '), detail };
+  }
+
+  /** R1: 오토 레이아웃. 화면 루트의 좌표 배치는 의도일 수 있어 사람 판단. */
+  function checkLayout(node, ctx, out) {
+    const hasKids = (node.children || []).length > 0;
+    if (hasKids && ['FRAME', 'GROUP', 'COMPONENT'].includes(node.type) && (!node.layoutMode || node.layoutMode === 'NONE')) {
+      out.push(makeFinding('R1', ctx.isScreenRoot ? 'REVIEW' : 'FAIL', ctx, node, ctx.isScreenRoot ? '화면 루트가 좌표 배치(의도인지 확인)' : '자식이 있는데 Auto Layout 없음(좌표 배치)'));
+    }
+    if (node.layoutPositioning === 'ABSOLUTE') out.push(makeFinding('R1', 'REVIEW', ctx, node, 'Auto Layout 안에서 절대 배치(의도된 띄움인지 확인)'));
+  }
+
+  /** R2-1: 컴포넌트와 이름이 같거나, 크기·구조 지문이 같은 일반 프레임 = Detach 의심. 노드 3개 미만은 우연히 같기 쉬워 지문 비교에서 뺀다. */
+  function checkDetached(node, ctx, comps, out) {
+    if (node.type !== 'FRAME') return;
+    if (comps.names.has(node.name)) { out.push(makeFinding('R2', 'FAIL', ctx, node, `컴포넌트 "${node.name}"와 이름이 같은 일반 프레임(Detach 의심)`)); return; }
+    if (countNodes(node) < 3) return;
+    const print = fingerprint(node, true);
+    const size = sizeOf(node);
+    for (const comp of comps.byId.values()) {
+      const sameSize = !size || !comp.size || (Math.abs(size.w - comp.size.w) < 1 && Math.abs(size.h - comp.size.h) < 1);
+      if (comp.nodes >= 3 && comp.print === print && sameSize) { out.push(makeFinding('R2', 'FAIL', ctx, node, `컴포넌트 "${comp.setName}"와 구조·크기가 같은 일반 프레임(Detach 의심)`)); return; }
+    }
+  }
+
+  /** R2-2: 인스턴스가 가리키는 컴포넌트 정의가 어디에도 없음. */
+  function checkInstance(node, ctx, comps, out) {
+    if (node.type !== 'INSTANCE') return;
+    const id = node.componentId;
+    if (!id || (!comps.byId.has(id) && !comps.known.has(id))) out.push(makeFinding('R2', 'WARN', ctx, node, `컴포넌트 정의(${id || 'id 없음'})를 찾지 못함 — 외부 라이브러리이거나 삭제됨`));
+  }
+
+  /** R2-3: 인스턴스가 아닌 같은 구조 형제 프레임 3개 이상 = 컴포넌트화 후보. */
+  function checkRepeats(node, ctx, out) {
+    const groups = new Map();
+    for (const child of node.children || []) {
+      if (child.type !== 'FRAME' || !(child.children || []).length || child.visible === false) continue;
+      const key = fingerprint(child, true);
+      groups.set(key, [...(groups.get(key) || []), child]);
+    }
+    for (const same of groups.values()) {
+      if (same.length >= 3) out.push(makeFinding('R2', 'REVIEW', { ...ctx, path: [...ctx.path, node.name] }, same[0], `같은 구조 형제 프레임 ${same.length}개가 인스턴스 아님: ${same.map((item) => item.name).join(', ')} — 컴포넌트로 만들지 판단`));
+    }
+  }
+
+  /** R3: 색·글자·간격·반경·효과가 변수나 스타일에 연결됐는지. */
+  function checkTokens(node, ctx, out) {
+    // 컴포넌트 세트 틀(Figma가 그리는 보라 점선 상자)은 코드로 나오지 않는다.
+    if (node.type === 'COMPONENT_SET') return;
+    const styles = node.styles || {};
+    for (const [kind, styleKey, label] of [['fills', 'fill', '칠'], ['strokes', 'stroke', '선']]) {
+      for (const paint of node[kind] || []) {
+        if (paint.type !== 'SOLID' || paint.visible === false) continue;
+        const linked = Boolean(paint.boundVariables && paint.boundVariables.color) || Boolean(styles[styleKey]) || Boolean(styles[kind]);
+        if (!linked) out.push(makeFinding('R3', 'FAIL', ctx, node, `${label} 색 직접값 ${hex(paint.color)}`));
+      }
+    }
+    if (node.type === 'TEXT' && !styles.text && !TEXT_KEYS.some((key) => bound(node, key))) {
+      const style = node.style || {};
+      out.push(makeFinding('R3', 'FAIL', ctx, node, `글자 스타일·변수 없음(${style.fontFamily || '?'} ${style.fontSize || '?'}px ${style.fontWeight || ''})`.trim()));
+    }
+    if (node.layoutMode && node.layoutMode !== 'NONE') {
+      const raw = SPACING_KEYS.filter((key) => typeof node[key] === 'number' && node[key] !== 0 && !bound(node, key));
+      if (raw.length) out.push(makeFinding('R3', 'WARN', ctx, node, `간격 직접값: ${raw.map((key) => `${key}=${node[key]}`).join(', ')}`));
+    }
+    const radius = node.cornerRadius || (node.rectangleCornerRadii || []).some((value) => value);
+    if (radius && !RADIUS_KEYS.some((key) => bound(node, key))) out.push(makeFinding('R3', 'WARN', ctx, node, `반경 직접값 ${node.cornerRadius ?? node.rectangleCornerRadii.join('/')}`));
+    const effects = (node.effects || []).filter((effect) => effect.visible !== false);
+    if (effects.length && !styles.effect && !bound(node, 'effects')) out.push(makeFinding('R3', 'WARN', ctx, node, `효과(${effects.map((effect) => effect.type).join(', ')}) 스타일 없음`));
+  }
+
+  function hex(color) {
+    if (!color) return '';
+    const to = (value) => Math.round(value * 255).toString(16).padStart(2, '0');
+    return `#${to(color.r)}${to(color.g)}${to(color.b)}${color.a !== undefined && color.a < 1 ? ` α${Math.round(color.a * 100) / 100}` : ''}`.toUpperCase();
+  }
+
+  /** R4-1·R4-3: 기본 이름, 같은 이름 형제(인스턴스·반복 후보 제외). */
+  function checkNames(node, ctx, out) {
+    if (node.type !== 'VECTOR' && DEFAULT_NAME.test(node.name.trim())) out.push(makeFinding('R4', 'WARN', ctx, node, '도구 기본 이름'));
+    const seen = new Map();
+    for (const child of node.children || []) {
+      if (child.type === 'INSTANCE' || child.visible === false) continue;
+      seen.set(child.name, [...(seen.get(child.name) || []), child]);
+    }
+    for (const [name, same] of seen) {
+      const repeated = same.every((child) => child.type === 'FRAME') && same.length >= 3;
+      if (same.length > 1 && !repeated) out.push(makeFinding('R4', 'WARN', { ...ctx, path: [...ctx.path, node.name] }, same[1], `같은 부모 안에 이름 "${name}"이 ${same.length}개(대응표 모호)`));
+    }
+  }
+
+  /** R4-2·R5: 대상({node, file}) 안의 컴포넌트 정의 검사(세트 이름, 상태 이름 단독 컴포넌트, 값이 하나인 variant 속성). */
+  function checkComponentDefs(docs, out) {
+    const standalone = [];
+    const visit = (node, parent, file, path, target) => {
+      const ctx = { file, path, target };
+      if (node.type === 'COMPONENT_SET' || (node.type === 'COMPONENT' && (!parent || parent.type !== 'COMPONENT_SET'))) {
+        if (!/^[A-Za-z]/.test(node.name.trim()) || DEFAULT_NAME.test(node.name.trim())) out.push(makeFinding('R4', 'FAIL', ctx, node, `컴포넌트 이름 "${node.name}"을 코드 이름으로 바꿀 수 없음(영문자로 시작하는 이름 필요)`));
+      }
+      if (node.type === 'COMPONENT' && (!parent || parent.type !== 'COMPONENT_SET')) {
+        standalone.push({ node, ctx });
+        if (STATE_WORD.test(node.name)) out.push(makeFinding('R5', 'FAIL', ctx, node, `상태 이름의 단독 컴포넌트 "${node.name}" — 세트의 variant로 만들 것`));
+      }
+      if (node.type === 'COMPONENT_SET') {
+        for (const [key, def] of Object.entries(node.componentPropertyDefinitions || {})) {
+          if (def.type === 'VARIANT' && (def.variantOptions || []).length < 2) out.push(makeFinding('R5', 'WARN', ctx, node, `variant 속성 "${key}"의 값이 하나뿐`));
+        }
+      }
+      (node.children || []).forEach((child) => visit(child, node, file, [...path, node.name], target));
+    };
+    docs.forEach((doc) => visit(doc.node, null, doc.file, [], doc.node.id));
+    // 상태 단어만 다른 단독 컴포넌트 묶음(Button, Button Disabled)은 한 세트로 합쳐야 한다.
+    const base = new Map();
+    for (const item of standalone) {
+      const key = item.node.name.replace(new RegExp(STATE_WORD.source, 'gi'), '$1').replace(/[\s/_=,-]+/g, ' ').trim().toLowerCase();
+      base.set(key, [...(base.get(key) || []), item]);
+    }
+    for (const items of base.values()) {
+      if (items.length > 1) out.push(makeFinding('R5', 'FAIL', items[0].ctx, items[0].node, `상태만 다른 단독 컴포넌트 ${items.length}개: ${items.map((item) => item.node.name).join(', ')} — 하나의 세트로`));
+    }
+  }
+
+  /** R6: 숨김(불리언 속성 연결 제외)과 빈 컨테이너. */
+  function checkCleanup(node, ctx, out) {
+    const refs = node.componentPropertyReferences || {};
+    if (node.visible === false && !refs.visible) out.push(makeFinding('R6', 'WARN', ctx, node, '숨김 레이어(불리언 속성에 연결되지 않음)'));
+    const paints = [...(node.fills || []), ...(node.strokes || [])].some((paint) => paint.visible !== false);
+    if (['FRAME', 'GROUP'].includes(node.type) && !(node.children || []).length && !paints) out.push(makeFinding('R6', 'WARN', ctx, node, '빈 컨테이너(자식·칠·선 없음)'));
+  }
+
+  /**
+   * 검사 단위(대상). 캔버스·섹션 바로 아래 노드이고, 문서 루트가 프레임이면 루트 자신이다.
+   * 화면 대상과 설명 보드·컴포넌트 리뷰 보드를 사람이 골라 빼도록 이 단위로 목록을 보여 준다.
+   */
+  function targetsOf(doc) {
+    const root = doc.document;
+    if (!['CANVAS', 'SECTION', 'DOCUMENT'].includes(root.type)) return [root];
+    const out = [];
+    const take = (node) => { for (const child of node.children || []) { if (child.type === 'SECTION') take(child); else out.push(child); } };
+    take(root);
+    return out;
+  }
+
+  /**
+   * 대상 하나를 돌며 규칙을 적용한다. 숨김 레이어의 하위는 R6 외 규칙에서 빼고,
+   * 인스턴스 안은 컴포넌트 소관이라 R3(override 직접값)만 본다. 컴포넌트 정의 안의 Detach 비교는 하지 않는다(자기 자신과 같음).
+   * seen: 이미 검사한 노드 id. 같은 노드가 여러 파일(screens.json과 screens\ENT001.json)에 있으면 한 번만 센다.
+   */
+  function walkTarget(target, file, comps, seen, out) {
+    let duplicates = 0;
+    const visit = (node, ctx) => {
+      if (seen.has(node.id)) { duplicates++; return; }
+      seen.add(node.id);
+      if (node.visible === false && !ctx.inInstance) { checkCleanup(node, ctx, out); return; }
+      if (!ctx.inInstance) {
+        checkLayout(node, ctx, out);
+        checkCleanup(node, ctx, out);
+        checkInstance(node, ctx, comps, out);
+        // 인스턴스 자신의 자식 이름·반복 구조는 컴포넌트 정의에서 본다.
+        if (node.type !== 'INSTANCE') checkNames(node, ctx, out);
+        if (!ctx.inComponent && node.type !== 'INSTANCE') { checkDetached(node, ctx, comps, out); checkRepeats(node, ctx, out); }
+      }
+      checkTokens(node, ctx, out);
+      const next = {
+        file, target: ctx.target, path: [...ctx.path, node.name], isScreenRoot: false,
+        inInstance: ctx.inInstance || node.type === 'INSTANCE',
+        inComponent: ctx.inComponent || node.type === 'COMPONENT' || node.type === 'COMPONENT_SET'
+      };
+      for (const child of node.children || []) visit(child, next);
+    };
+    visit(target, { file, target: target.id, path: [], isScreenRoot: target.type === 'FRAME', inInstance: false, inComponent: false });
+    return duplicates;
+  }
+
+  /**
+   * 파일 목록 전체를 판정한다. options.exclude: 검사에서 뺄 대상 노드 id 집합.
+   * 컴포넌트 정의는 뺀 대상까지 모두 모은다(Detach·인스턴스 판정에 필요하다).
+   */
+  function analyze(files, options = {}) {
+    const exclude = options.exclude || new Set();
+    const fileReport = [];
+    const docs = [];
+    for (const file of files) {
+      const read = readFile(file);
+      if (read.status !== 'ok') { fileReport.push({ name: file.name, status: read.status, reason: read.reason }); continue; }
+      read.docs.forEach((doc) => docs.push({ ...doc, file: file.name }));
+      fileReport.push({ name: file.name, status: 'checked', reason: '', docs: read.docs.length });
+    }
+    const comps = collectComponents(docs);
+    const findings = [];
+    const targets = [];
+    const defs = [];
+    const seen = new Set();
+    for (const doc of docs) {
+      for (const node of targetsOf(doc)) {
+        const entry = { id: node.id, name: node.name, type: node.type, file: doc.file, nodes: countNodes(node), included: !exclude.has(node.id), duplicate: seen.has(node.id) };
+        targets.push(entry);
+        if (!entry.included || entry.duplicate) continue;
+        entry.duplicateNodes = walkTarget(node, doc.file, comps, seen, findings);
+        defs.push({ node, file: doc.file });
+      }
+    }
+    // 상태만 다른 단독 컴포넌트는 여러 대상에 흩어져 있을 수 있어 포함한 대상 전체를 한 번에 본다.
+    checkComponentDefs(defs, findings);
+    for (const file of fileReport) {
+      const mine = targets.filter((target) => target.file === file.name);
+      if (file.status !== 'checked') continue;
+      const dupes = mine.filter((target) => target.duplicate).length + mine.reduce((sum, target) => sum + (target.duplicateNodes ? 1 : 0), 0);
+      if (mine.length && mine.every((target) => target.duplicate)) file.status = 'duplicate';
+      file.reason = dupes ? `다른 파일과 겹치는 대상·노드를 한 번만 셈(${dupes}곳)` : '';
+    }
+    // 키는 다시 판정해도(대상 선택을 바꿔도) 같도록 규칙·노드·내용으로 만든다. 사람 확인 체크가 유지된다.
+    for (const finding of findings) finding.key = `${finding.rule}|${finding.id}|${finding.detail}`;
+    const included = targets.filter((target) => target.included && !target.duplicate);
+    const nodes = included.reduce((sum, target) => sum + target.nodes, 0);
+    return { rules: RULES, checklist: CHECKLIST, findings, files: fileReport, targets, stats: { docs: included.length, nodes, components: comps.byId.size } };
+  }
+
+  /** 규칙별 개수와 판정, 전체 판정. reviewed: 확인된 REVIEW key 집합, checked: 체크된 체크리스트 key 집합. */
+  function summarize(result, reviewed, checked) {
+    const rules = result.rules.map((rule) => {
+      const items = result.findings.filter((finding) => finding.rule === rule.id);
+      const count = (level) => items.filter((finding) => finding.level === level).length;
+      const openReviews = items.filter((finding) => finding.level === 'REVIEW' && !reviewed.has(finding.key)).length;
+      const openChecks = result.checklist[rule.id].filter((_, index) => !checked.has(`${rule.id}-${index}`)).length;
+      const verdict = count('FAIL') ? 'FAIL' : openReviews || openChecks ? 'REVIEW' : 'PASS';
+      return { ...rule, fail: count('FAIL'), warn: count('WARN'), review: count('REVIEW'), openReviews, openChecks, verdict };
+    });
+    const fails = rules.reduce((sum, rule) => sum + rule.fail, 0);
+    const open = rules.reduce((sum, rule) => sum + rule.openReviews + rule.openChecks, 0);
+    const overall = fails ? 'FAIL' : open ? 'REVIEW' : 'PASS';
+    return { rules, overall, fails, open };
+  }
+
+  const LABEL = { FAIL: '불통과', REVIEW: '조건부(사람 검토 남음)', PASS: '통과' };
+
+  /** md 표 칸 안의 글자. 줄바꿈과 | 는 표를 깨고, < 는 md 보기에서 HTML 태그가 되므로 바꾼다. */
+  function cell(value) {
+    return String(value ?? '').replace(/\r?\n/g, ' ').replace(/\|/g, '\\|').replace(/</g, '&lt;');
+  }
+
+  /** 판정 결과 md. notes: REVIEW·체크리스트 key → 메모. */
+  function toMarkdown(result, state, meta) {
+    const sum = summarize(result, state.reviewed, state.checked);
+    const lines = [
+      '# Figma → React 변환 규칙 판정 결과', '',
+      `- 실행 시각: ${meta.time}`, `- 입력: ${meta.source}`,
+      `- 검사 문서 ${result.stats.docs}개 · 노드 ${result.stats.nodes}개 · 컴포넌트 정의 ${result.stats.components}개`,
+      `- **전체 판정: ${LABEL[sum.overall]}** (FAIL ${sum.fails}건, 확인 안 된 사람 검토 ${sum.open}건)`, '',
+      '## 규칙별 요약', '', '| 규칙 | 내용 | FAIL | WARN | REVIEW(확인/전체) | 체크리스트(완료/전체) | 판정 |', '|---|---|---|---|---|---|---|',
+      ...sum.rules.map((rule) => `| ${rule.id} | ${cell(rule.title)} | ${rule.fail} | ${rule.warn} | ${rule.review - rule.openReviews}/${rule.review} | ${result.checklist[rule.id].length - rule.openChecks}/${result.checklist[rule.id].length} | ${LABEL[rule.verdict]} |`), '',
+      '## 검사 범위', '', '| 포함 | 파일 | 대상(최상위 노드) | 종류 | 노드 | FAIL | WARN | REVIEW |', '|---|---|---|---|---|---|---|---|',
+      ...result.targets.map((target) => {
+        const mine = result.findings.filter((finding) => finding.target === target.id);
+        const n = (level) => mine.filter((finding) => finding.level === level).length;
+        const mark = target.duplicate ? '중복(다른 파일에서 검사)' : target.included ? '포함' : '**제외**';
+        return `| ${mark} | ${cell(target.file)} | ${cell(target.name)} \`${cell(target.id)}\` | ${target.type} | ${target.nodes} | ${n('FAIL')} | ${n('WARN')} | ${n('REVIEW')} |`;
+      }), ''
+    ];
+    for (const rule of result.rules) {
+      const items = result.findings.filter((finding) => finding.rule === rule.id);
+      lines.push(`## ${rule.id} ${rule.title}`, '', `> ${rule.why}`, '');
+      if (items.length) {
+        lines.push('| 등급 | 파일 | 노드 id | 노드 | 경로 | 내용 | 사람 확인 |', '|---|---|---|---|---|---|---|');
+        for (const finding of items) {
+          const human = finding.level === 'REVIEW' ? `${state.reviewed.has(finding.key) ? '✅ 확인' : '⬜ 미확인'}${state.notes[finding.key] ? ` — ${cell(state.notes[finding.key])}` : ''}` : '';
+          lines.push(`| ${finding.level} | ${cell(finding.file)} | \`${cell(finding.id)}\` | ${cell(finding.name)} | ${cell(finding.path)} | ${cell(finding.detail)} | ${human} |`);
+        }
+      } else lines.push('위반 없음.');
+      lines.push('', '사람 검토 체크리스트:', '');
+      result.checklist[rule.id].forEach((text, index) => {
+        const key = `${rule.id}-${index}`;
+        lines.push(`- [${state.checked.has(key) ? 'x' : ' '}] ${text}${state.notes[key] ? ` — 메모: ${state.notes[key].replace(/\r?\n/g, ' ').replace(/</g, '&lt;')}` : ''}`);
+      });
+      lines.push('');
+    }
+    lines.push('## 읽은 파일', '', '| 파일 | 상태 | 비고 |', '|---|---|---|',
+      ...result.files.map((file) => `| ${cell(file.name)} | ${{ checked: `검사(문서 ${file.docs}개)`, duplicate: '중복만 있음', skip: '건너뜀', error: '읽기 실패' }[file.status]} | ${cell(file.reason)} |`), '',
+      '## 판정 기준과 한계', '',
+      '- 판정은 JSON 필드 값·이름 정규식·레이어 구조 비교만 쓴다(AI 없음). 같은 입력은 늘 같은 결과다.',
+      '- FAIL: 필수 위반(규칙 불통과). WARN: 권고 위반. REVIEW: 스크립트가 의도를 알 수 없어 사람이 판단.',
+      '- Detach 표시는 REST JSON에 없어, 이름·구조·크기가 모두 바뀐 사본은 찾지 못한다(체크리스트 R2 참고).',
+      '- 인스턴스 안 노드는 컴포넌트 정의에서 검사하고, 인스턴스에서는 override 직접값(R3)만 본다. 숨김 레이어의 하위는 R6에서만 센다.', '');
+    return lines.join('\n');
+  }
+
+  const api = { analyze, summarize, toMarkdown, fingerprint, LABEL };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  else global.FigmaRuleEngine = api;
+})(typeof window !== 'undefined' ? window : globalThis);
+</script>
+
+<script>
+(function () {
+  'use strict';
+  const engine = window.FigmaRuleEngine;
+  const $ = (id) => document.getElementById(id);
+  const state = { result: null, files: [], exclude: new Set(), source: '', reviewed: new Set(), checked: new Set(), notes: {}, rule: null };
+
+  /** 화면에 넣는 모든 글자(레이어 이름·파일 이름)를 이스케이프한다. */
+  function esc(value) {
+    return String(value ?? '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+  }
+
+  async function readAll(fileList, source) {
+    const files = [...fileList].filter((file) => /\.json$/i.test(file.name) && !/__MACOSX|(^|\/)\._/.test(file.webkitRelativePath || file.name));
+    if (!files.length) { $('status').textContent = 'JSON 파일이 없습니다.'; return; }
+    $('status').textContent = `${files.length}개 파일 읽는 중…`;
+    try {
+      const loaded = await Promise.all(files.map(async (file) => ({ name: file.webkitRelativePath || file.name, text: await file.text() })));
+      loaded.sort((a, b) => a.name.localeCompare(b.name));
+      state.files = loaded;
+      state.exclude = new Set();
+      state.result = engine.analyze(loaded);
+      state.source = source || (loaded[0].name.split('/')[0] ?? '');
+      state.reviewed = new Set(); state.checked = new Set(); state.notes = {}; state.rule = null;
+      $('status').textContent = `${files.length}개 파일 검사 완료`;
+      render();
+    } catch (error) {
+      $('status').textContent = `[readAll] 파일 읽기 실패 - ${error.message}`;
+    }
+  }
+
+  function render() {
+    for (const id of ['summary', 'targets', 'findings', 'review', 'filelist']) $(id).classList.remove('hidden');
+    renderSummary(); renderTargets(); renderRows(); renderChecklist(); renderFiles();
+  }
+
+  /** 대상 선택을 바꾸면 다시 판정한다(사람 확인 체크·메모는 키가 같아 그대로 남는다). */
+  function rerun() {
+    state.result = engine.analyze(state.files, { exclude: state.exclude });
+    renderSummary(); renderTargets(); renderRows();
+  }
+
+  function renderTargets() {
+    const findings = state.result.findings;
+    $('target-rows').innerHTML = state.result.targets.map((target) => {
+      const mine = findings.filter((finding) => finding.target === target.id);
+      const n = (level) => mine.filter((finding) => finding.level === level).length;
+      const box = target.duplicate ? '<span class="note">중복</span>' : `<input type="checkbox" data-target="${esc(target.id)}" ${target.included ? 'checked' : ''}>`;
+      return `<tr class="${target.included && !target.duplicate ? '' : 'muted'}"><td>${box}</td><td class="mono">${esc(target.file)}</td><td>${esc(target.name)} <span class="mono">${esc(target.id)}</span></td><td>${esc(target.type)}</td><td>${target.nodes}</td>
+        <td>${target.included && !target.duplicate ? `<span class="badge b-fail">${n('FAIL')}</span> <span class="badge b-warn">${n('WARN')}</span> <span class="badge b-review">${n('REVIEW')}</span>` : ''}</td></tr>`;
+    }).join('');
+    const active = state.result.targets.filter((target) => target.included && !target.duplicate).length;
+    $('target-count').textContent = `대상 ${state.result.targets.length}개 중 ${active}개 검사`;
+  }
+
+  function renderSummary() {
+    const sum = engine.summarize(state.result, state.reviewed, state.checked);
+    const overall = $('overall');
+    overall.className = `badge big ${sum.overall}`;
+    overall.textContent = engine.LABEL[sum.overall];
+    $('overall-why').textContent = `FAIL ${sum.fails}건 · 확인 안 된 사람 검토 ${sum.open}건`;
+    const stats = state.result.stats;
+    $('scope').textContent = `입력: ${state.source} · 문서 ${stats.docs}개 · 노드 ${stats.nodes}개 · 컴포넌트 정의 ${stats.components}개. 카드를 누르면 그 규칙만 봅니다.`;
+    $('cards').innerHTML = sum.rules.map((rule) => `
+      <div class="card ${state.rule === rule.id ? 'active' : ''}" data-rule="${rule.id}">
+        <h3>${rule.id} ${esc(rule.title)}</h3>
+        <span class="badge ${rule.verdict}">${engine.LABEL[rule.verdict]}</span>
+        <div class="counts"><span class="badge b-fail">FAIL ${rule.fail}</span><span class="badge b-warn">WARN ${rule.warn}</span><span class="badge b-review">REVIEW ${rule.review - rule.openReviews}/${rule.review}</span><span class="badge b-review">체크 ${state.result.checklist[rule.id].length - rule.openChecks}/${state.result.checklist[rule.id].length}</span></div>
+      </div>`).join('');
+  }
+
+  function visibleFindings() {
+    const levels = new Set([...document.querySelectorAll('[data-level]')].filter((box) => box.checked).map((box) => box.dataset.level));
+    const query = $('search').value.trim().toLowerCase();
+    return state.result.findings.filter((finding) => levels.has(finding.level) && (!state.rule || finding.rule === state.rule) &&
+      (!query || [finding.name, finding.id, finding.file, finding.detail, finding.path].join(' ').toLowerCase().includes(query)));
+  }
+
+  function renderRows() {
+    const rows = visibleFindings();
+    $('shown').textContent = `${rows.length} / ${state.result.findings.length}건${state.rule ? ` (${state.rule}만)` : ''}`;
+    $('rows').innerHTML = rows.length ? rows.slice(0, 2000).map((finding) => `
+      <tr>
+        <td><span class="badge ${finding.level}">${finding.level}</span></td>
+        <td>${finding.rule}</td>
+        <td class="mono">${esc(finding.file)}</td>
+        <td><div>${esc(finding.name)}</div><div class="mono">${esc(finding.id)}</div></td>
+        <td class="path">${esc(finding.path)}</td>
+        <td>${esc(finding.detail)}</td>
+        <td>${finding.level === 'REVIEW' ? `<label><input type="checkbox" data-review="${finding.key}" ${state.reviewed.has(finding.key) ? 'checked' : ''}> 확인</label><input class="memo" data-note="${finding.key}" placeholder="판단 근거" value="${esc(state.notes[finding.key])}">` : ''}</td>
+      </tr>`).join('') : '<tr><td colspan="7" class="empty">조건에 맞는 항목이 없습니다.</td></tr>';
+  }
+
+  function renderChecklist() {
+    $('checklist').innerHTML = state.result.rules.map((rule) => state.result.checklist[rule.id].map((text, index) => {
+      const key = `${rule.id}-${index}`;
+      return `<div class="check-item"><input type="checkbox" data-check="${key}" ${state.checked.has(key) ? 'checked' : ''}><strong>${rule.id}</strong><span>${esc(text)}</span><input class="memo" data-note="${key}" placeholder="확인 근거" value="${esc(state.notes[key])}"></div>`;
+    }).join('')).join('');
+  }
+
+  function renderFiles() {
+    const files = state.result.files;
+    const checked = files.filter((file) => file.status === 'checked').length;
+    $('file-summary').textContent = `읽은 파일 ${files.length}개 (검사 ${checked} · 중복만 ${files.filter((f) => f.status === 'duplicate').length} · 건너뜀 ${files.filter((f) => f.status === 'skip').length} · 실패 ${files.filter((f) => f.status === 'error').length})`;
+    const label = { checked: '검사', duplicate: '중복만 있음', skip: '건너뜀', error: '읽기 실패' };
+    $('file-items').innerHTML = files.map((file) => `<li><span class="mono">${esc(file.name)}</span> — ${label[file.status]}${file.docs ? `(문서 ${file.docs}개)` : ''}${file.reason ? ` · ${esc(file.reason)}` : ''}</li>`).join('');
+  }
+
+  function download() {
+    const now = new Date();
+    const pad = (value) => String(value).padStart(2, '0');
+    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}`;
+    const text = engine.toMarkdown(state.result, state, { time: now.toLocaleString('ko-KR'), source: state.source });
+    const url = URL.createObjectURL(new Blob([text], { type: 'text/markdown;charset=utf-8' }));
+    const link = Object.assign(document.createElement('a'), { href: url, download: `figma-rule-report_${stamp}.md` });
+    document.body.append(link); link.click(); link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  /** 끌어 놓은 폴더를 파일 목록으로 펼친다(webkitGetAsEntry). */
+  async function entriesToFiles(items) {
+    const out = [];
+    const walk = async (entry, prefix) => {
+      if (entry.isFile) { const file = await new Promise((resolve, reject) => entry.file(resolve, reject)); Object.defineProperty(file, 'webkitRelativePath', { value: prefix + file.name }); out.push(file); return; }
+      const reader = entry.createReader();
+      let batch;
+      do { batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject)); for (const child of batch) await walk(child, `${prefix}${entry.name}/`); } while (batch.length);
+    };
+    for (const item of items) { const entry = item.webkitGetAsEntry && item.webkitGetAsEntry(); if (entry) await walk(entry, ''); }
+    return out;
+  }
+
+  $('folder').addEventListener('change', (event) => readAll(event.target.files));
+  $('files').addEventListener('change', (event) => readAll(event.target.files, '선택한 파일'));
+  const drop = $('drop');
+  drop.addEventListener('dragover', (event) => { event.preventDefault(); drop.classList.add('over'); });
+  drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+  drop.addEventListener('drop', async (event) => {
+    event.preventDefault(); drop.classList.remove('over');
+    const files = await entriesToFiles([...event.dataTransfer.items]);
+    readAll(files.length ? files : event.dataTransfer.files);
+  });
+  $('cards').addEventListener('click', (event) => {
+    const card = event.target.closest('[data-rule]');
+    if (!card) return;
+    state.rule = state.rule === card.dataset.rule ? null : card.dataset.rule;
+    renderSummary(); renderRows();
+  });
+  document.querySelectorAll('[data-level]').forEach((box) => box.addEventListener('change', renderRows));
+  $('search').addEventListener('input', renderRows);
+  document.addEventListener('change', (event) => {
+    const target = event.target;
+    if (target.dataset.review) { target.checked ? state.reviewed.add(target.dataset.review) : state.reviewed.delete(target.dataset.review); renderSummary(); }
+    if (target.dataset.check) { target.checked ? state.checked.add(target.dataset.check) : state.checked.delete(target.dataset.check); renderSummary(); }
+  });
+  document.addEventListener('input', (event) => { if (event.target.dataset.note) state.notes[event.target.dataset.note] = event.target.value; });
+  $('download').addEventListener('click', download);
+  $('target-rows').addEventListener('change', (event) => {
+    const id = event.target.dataset.target;
+    if (!id) return;
+    event.target.checked ? state.exclude.delete(id) : state.exclude.add(id);
+    rerun();
+  });
+  for (const [button, on] of [['target-all', true], ['target-none', false]]) {
+    $(button).addEventListener('click', () => {
+      state.exclude = on ? new Set() : new Set(state.result.targets.map((target) => target.id));
+      rerun();
+    });
+  }
+})();
+</script>
+</body>
+</html>
