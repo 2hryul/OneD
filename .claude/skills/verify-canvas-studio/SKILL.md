@@ -63,7 +63,8 @@ Node 20 이상, `app/node_modules/vite`, 하네스의 `playwright-core`, Edge/Ch
 | 레이어 행 | `.layer-row` 중 `.layer-name` 글자가 정확히 같은 것. 자식은 접혀 있으니 부모 행의 `getByRole('button', { name: '펼치기' })`를 먼저 누른다 |
 | 상태 표시줄(알림·레이어 수·선택) | `footer.statusbar` |
 | 코드 창 | `.code-modal`, 제목 `header strong`(`<이름>.tsx · <이름>.css`), `getByRole('button', { name: /^zip 받기/ })` |
-| .fig 가져오기 창 | `.import-modal`(글자 `Figma 프레임 가져오기`), 프레임 `select`, node-id `input`, `getByRole('button', { name: '가져오기', exact: true })` |
+| 앱 zip | 코드 창의 `getByRole('button', { name: /^앱 zip/ })`. 페이지의 화면 전부 `screens/<이름>/` + 연결을 잇는 `App.tsx`·`main.tsx`·`index.html`. 시작 화면은 고른 도형의 화면 |
+| .fig 가져오기 창 | `.import-modal`(글자 `Figma 프레임 가져오기`), 프레임 `select`, node-id `getByRole('textbox', { name: '또는 Figma 링크·node-id' })`(쉼표로 여러 개), `getByRole('checkbox', { name: /연결된 화면 함께 가져오기/ })`(기본 켜짐, 프레임 하나를 잴 때는 끈다), `getByRole('button', { name: '가져오기', exact: true })` |
 | 가져오기 보고서 | `.report-modal` |
 | 자동 저장본 | IndexedDB `canvas-studio-docs` 저장소 `docs`의 키 `canvas-studio-v1`(문서 JSON 문자열). IndexedDB를 못 쓰면 `localStorage['canvas-studio-v1']`. `harness/lib.mjs`의 `readAutosave(page)`가 둘 다 본다. 이미지는 IndexedDB `canvas-studio-assets` |
 

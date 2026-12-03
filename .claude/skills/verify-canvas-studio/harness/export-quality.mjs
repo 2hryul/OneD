@@ -158,7 +158,9 @@ async function editorPass(browser, url, file, frame, dir) {
     await page.goto(url);
     await page.getByLabel('문서 이름').waitFor({ timeout: 15_000 });
     const modal = await openFig(page, file);
-    await modal.locator('input').fill(frame.id);
+    await modal.getByRole('textbox', { name: '또는 Figma 링크·node-id' }).fill(frame.id);
+    // 프레임 하나를 재는 여정이다. 연결된 화면까지 가져오면 문서 이름·루트가 달라진다.
+    await modal.getByRole('checkbox', { name: /연결된 화면 함께 가져오기/ }).uncheck();
     await modal.getByRole('button', { name: '가져오기', exact: true }).click();
     await modal.waitFor({ state: 'detached', timeout: 120_000 });
     const report = page.locator('.report-modal');

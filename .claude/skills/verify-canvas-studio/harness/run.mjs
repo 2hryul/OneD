@@ -147,8 +147,10 @@ const journeys = {
     const node = process.env.VERIFY_FIG_NODE;
     // node-id를 직접 넣는 경우 목록은 필요 없다(맨 위에 프레임이 없는 파일도 node-id로는 가져올 수 있다).
     ev.check('가져오기 창에 프레임 목록', options.length > 0 || Boolean(node), node ? `${options.length}개 · node-id ${node} 직접 입력` : `${options.length}개`);
-    if (node) await modal.locator('input').fill(node);
+    if (node) await modal.getByRole('textbox', { name: '또는 Figma 링크·node-id' }).fill(node);
     else if (options.length) await modal.locator('select').selectOption(options[0].value);
+    // 프레임 하나를 가져오는 여정이다. 연결된 화면까지 가져오면 문서 이름·루트가 달라진다.
+    await modal.getByRole('checkbox', { name: /연결된 화면 함께 가져오기/ }).uncheck();
     await ev.shot('fig-modal');
     await modal.getByRole('button', { name: '가져오기', exact: true }).click();
     await modal.waitFor({ state: 'detached', timeout: 120_000 }).catch(() => {});
