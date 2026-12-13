@@ -5,6 +5,7 @@ import { transformSync } from 'esbuild';
 import { importFigNode, listFigFrames, listFigTopNodes, readFigFile } from '../src/figmaImport';
 import { parseDocument, walkPage } from '../src/model';
 import { exportTsx } from '../src/export';
+import { layoutContainer } from '../src/layoutEdits';
 
 /**
  * 실제 .fig 회귀: 폴더 안 모든 파일의 가져오기 창 프레임을 앱과 같은 순서로 가져와,
@@ -35,4 +36,35 @@ describe('real .fig files', () => {
       }
     }, 300_000);
   }
+
+  it.skipIf(!dir)('reports layout deviation against stored Figma coordinates', () => {
+    let containers = 0;
+    let different = 0;
+    let worst = 0;
+    for (const file of files) {
+      const fig = readFigFile(new Uint8Array(readFileSync(join(dir!, file))));
+      const frames = listFigFrames(fig);
+      for (const entry of frames.length ? frames : listFigTopNodes(fig)) {
+        const { document } = importFigNode(fig, entry.id);
+        const page = document.pages[0]!;
+        for (const container of walkPage(page).filter((node) => Boolean(node.layout))) {
+          containers++;
+          let max = 0;
+          for (const change of layoutContainer(document, page.id, container.id).redo) {
+            if (change.type !== 'modObj') continue;
+            const node = page.objects[change.id];
+            if (!node) continue;
+            for (const key of ['x', 'y', 'width', 'height'] as const) {
+              const value = change.set[key];
+              if (typeof value === 'number') max = Math.max(max, Math.abs(value - node[key]));
+            }
+          }
+          if (max > 0.5) different++;
+          worst = Math.max(worst, max);
+        }
+      }
+    }
+    console.info(`[real-layout] files=${files.length} containers=${containers} over0.5px=${different} max=${worst.toFixed(2)}px`);
+    expect(files.length).toBeGreaterThan(0);
+  }, 300_000);
 });

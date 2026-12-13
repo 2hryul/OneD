@@ -2,13 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, 
 import { emptyPage, isContainer, parseDocument, solid, walkPage, type BoolOp, type DesignDocument, type DesignNode, type Matrix, type NodeInput, type Page, type Paint, type SubPath } from './model';
 import {
   EMPTY_TRANSACTION, addPage, addShape, deletePage, renamePage, applyChanges, childrenOf, composeTransactions, createBoolean, createMask, deleteShapes, fitPathBounds, flattenToPath, groupShapes, moveMany,
-  flipShapes, recordTransaction, removeToken, reparentShape, replaceDocument, setToken, resizeShape, rotateShape, topLevelIds, ungroupShape, updateShape,
+  flipShapes, recordTransaction, removeToken, reparentShape, replaceDocument, setToken, setTokenMode, resizeShape, rotateShape, topLevelIds, ungroupShape, updateShape,
   type FlipAxis, type HistoryEntry, type Transaction
 } from './changes';
 import { applyPoint, boundsOf, center, invert, resizeBox, rotationDegrees, worldCorners, worldMatrix, type Handle, type Point, type Rect } from './geometry';
 import { insertPoint, nearestSegment } from './path';
 import { BooleanButtons, PathEditOverlay, PathSection, PenOverlay, movePathPart, parseTarget, penAddPoint, penNodeInput, penSetHandle, removePathPoint, toggleSmooth, type PenDraft, type PathTarget } from './pathTools';
-import { snapMove, type Guide } from './snapping';
+import { snapMove, snapResize, type Guide } from './snapping';
 import { dropIndex } from './layoutEdits';
 import { normalizeAfterEdit } from './normalize';
 import { cleanItem } from './layoutPanels';
@@ -26,13 +26,15 @@ import { reorderNodes, type ReorderMode } from './arrange';
 import { Rulers } from './rulers';
 import { measureBetween } from './measure';
 import type { PluginHost, PluginInfo } from './pluginApi';
-import { LayersPanel, PagesPanel, PropertiesPanel, type DropPosition } from './panels';
+import { LayersPanel, MultiSizeFields, PagesPanel, PropertiesPanel, type DropPosition } from './panels';
 import { exportTsx, MANIFEST_PATH, type ExportManifest } from './export';
 import { deltaExport, diffImport, mergeRevision, pageWith, type ChangeKind, type ImportDiff } from './importDiff';
 import { figmaNodeId, importFigNode, importFigNodes, listFigFrames, listFigTopNodes, readFigFile, withLinkedScreens, type FigFrameEntry, type FigImportResult, type ImportReport } from './figmaImport';
 import type { FigDocument } from 'openfig-core';
 import { base64ToBytes, bytesToBase64, contentId, getAssets, putAssets, readImageSize, referencedAssets, sniffImageMime, type AssetRecord } from './assets';
 import { ImportReportModal } from './report';
+import { ImageComparePanel } from './imageComparePanel';
+import { trapDialogFocus } from './dialogFocus';
 import { FigmaLinkModal } from './figmaLinkPanel';
 import { AssetsPanel } from './assetsPanel';
 import { ComponentSection, TokenSection, type PropActions } from './componentPanels';
@@ -40,10 +42,12 @@ import { addComponentProp, propOwner, removeComponentProp, setInstanceProp, upda
 import { applyToken, combineAsVariants, createComponent, createInstance, detachInstance, resetOverrides, switchVariant } from './components';
 import { autosaver, type Startup } from './storage';
 import { PrototypeLinks, PrototypePanel } from './prototypePanels';
-import { screenOf, screensOf, startScreen } from './prototype';
+import { prototypeIssues, screenOf, screensOf, startScreen } from './prototype';
 import { exportApp } from './exportApp';
 import { Viewer } from './viewer';
 import { useCollab } from './useCollab';
+import { collabApi } from './collab';
+import { syncSharedAssetPass } from './sharedAssetSync';
 import { CommentPins, CommentsPanel, PresenceBar, RemoteCursors, ShareModal } from './collabPanels';
 import type { CommentThread } from './collabTypes';
 import { InspectPanel } from './inspectPanel';
@@ -57,7 +61,7 @@ type Drag =
   | { kind: 'pan'; startX: number; startY: number; panX: number; panY: number }
   | { kind: 'marquee'; pageId: string; start: Point; base: string[] }
   | { kind: 'move'; startX: number; startY: number; before: DesignDocument; pageId: string; ids: string[]; moving: Rect; others: Rect[]; tx?: Transaction }
-  | { kind: 'resize'; startX: number; startY: number; before: DesignDocument; pageId: string; id: string; handle: Handle; tx?: Transaction }
+  | { kind: 'resize'; startX: number; startY: number; before: DesignDocument; pageId: string; id: string; handle: Handle; others: Rect[]; tx?: Transaction }
   | { kind: 'rotate'; before: DesignDocument; pageId: string; id: string; pivot: Point; startAngle: number; baseAngle: number; tx?: Transaction }
   | { kind: 'pen-handle' }
   // 경로 편집: base는 누른 시점 경로(점을 넣었으면 넣은 뒤), path는 지금까지 끈 결과. 놓을 때 상자를 경로에 맞춘다.
@@ -172,9 +176,18 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
     if (recovery.length === 1) { download('canvas-studio-recovery.json', recovery[0]!, 'application/json'); return; }
     downloadBlob('canvas-studio-recovery.zip', new Blob([createZip(recovery.map((data, index) => ({ path: `canvas-studio-recovery-${index + 1}.json`, data })))], { type: 'application/zip' }));
   };
-  const [save] = useState(() => autosaver(startup.store));
+  const [save] = useState(() => autosaver(startup.store, startup.baseRaw));
   const [doc, setDocState] = useState<DesignDocument>(startup.document);
-  const [saveFailed, setSaveFailed] = useState(false);
+  const [saveStatus, setSaveStatus] = useState<'clean' | 'pending' | 'saved' | 'failed' | 'conflict'>(startup.saveBlocked || startup.store.kind === 'none' ? 'failed' : startup.isNew || startup.notice ? 'clean' : 'saved');
+  const [showGettingStarted, setShowGettingStarted] = useState(Boolean(startup.isNew));
+  const [commandsOpen, setCommandsOpen] = useState(false);
+  const [compareOpen, setCompareOpen] = useState(false);
+  const [commandQuery, setCommandQuery] = useState('');
+  const commandReturnFocus = useRef<HTMLElement | null>(null);
+  const commandResultsRef = useRef<HTMLDivElement>(null);
+  const openCommands = (): void => { commandReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; setCommandQuery(''); setCommandsOpen(true); };
+  const closeCommands = (): void => { setCommandsOpen(false); commandReturnFocus.current?.focus(); };
+  const saveGeneration = useRef(0);
   const docRef = useRef(doc);
   const history = useRef<{ past: HistoryEntry[]; future: Transaction[] }>({ past: [], future: [] });
   const [, setHistoryVersion] = useState(0);
@@ -190,6 +203,7 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
   const [pan, setPan] = useState({ x: 170, y: 92 });
   const panRef = useRef(pan);
   const [guides, setGuides] = useState<Guide[]>([]);
+  const [snapEnabled, setSnapEnabled] = useState(true);
   /** Alt를 누른 채 마우스를 올린 도형. 고른 영역에서 이 도형까지 거리를 보여 준다. */
   const [measureId, setMeasureId] = useState<string | null>(null);
   const lastHover = useRef<{ element: HTMLElement; point: Point } | null>(null);
@@ -207,6 +221,7 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
   // 고른 화면의 프로토타입 연결이 가리키는 화면도 함께 가져올지. 연결은 목적지 화면이 문서에 있어야 성립한다.
   const [figLinked, setFigLinked] = useState(true);
   const [importing, setImporting] = useState(false);
+  const [importError, setImportError] = useState('');
   const [notice, setNotice] = useState(startup.notice ?? '프레임 또는 요소를 선택해 편집하세요.');
   const [spaceHeld, setSpaceHeld] = useState(false);
   const spaceHeldRef = useRef(false);
@@ -217,7 +232,11 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
   const imageRef = useRef<HTMLInputElement>(null);
   const imageTarget = useRef<{ nodeId: string; index: number } | null>(null);
   const [assetUrls, setAssetUrls] = useState<Record<string, string>>({});
+  const [missingAssets, setMissingAssets] = useState<ReadonlySet<string>>(new Set());
   const requestedAssets = useRef(new Set<string>());
+  const savedAssetIds = useRef(new Set<string>());
+  const sharedAssets = useRef<{ key: string; uploaded: Set<string>; warned: boolean }>({ key: '', uploaded: new Set(), warned: false });
+  const [sharedAssetPending, setSharedAssetPending] = useState(0);
   const [importReport, setImportReport] = useState<ImportReport | null>(null);
   /** 이미 있는 프레임을 다시 가져왔을 때의 비교 결과. 반영하기 전까지 문서는 그대로다. */
   const [pendingDiff, setPendingDiff] = useState<{ diff: ImportDiff; imported: FigImportResult; id: string } | null>(null);
@@ -237,8 +256,10 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
   const [viewerStart, setViewerStart] = useState<string | null>(null);
 
   const page = pageOf(doc, pageId);
+  const prototypeWarnings = useMemo(() => rightTab === 'prototype' ? prototypeIssues(page) : [], [page, rightTab]);
   // 이미지 주소가 바뀔 때만 새 함수가 되게 한다. 렌더마다 새 함수면 모든 도형이 다시 그려진다.
   const resolveAsset = useCallback((assetId: string) => assetUrls[assetId] ?? null, [assetUrls]);
+  const sharedAssetKey = useMemo(() => JSON.stringify(referencedAssets(doc).sort()), [doc]);
   const liveSelection = selectedIds.filter((id) => page.objects[id]);
   const selected = liveSelection.length === 1 ? page.objects[liveSelection[0]!]! : null;
   const assetFile = useCallback((assetId: string) => {
@@ -348,7 +369,7 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
 
   useEffect(() => { fitCanvas(pageOf(docRef.current, startup.document.pages[0]!.id)); }, [fitCanvas, startup]);
 
-  const setDoc = useCallback((next: DesignDocument) => { docRef.current = next; setDocState(next); }, []);
+  const setDoc = useCallback((next: DesignDocument) => { saveGeneration.current++; setSaveStatus('pending'); docRef.current = next; setDocState(next); }, []);
 
   /**
    * 서버에서 온 문서를 화면에 반영한다. 처음 받은 문서면 기록과 선택을 비운다.
@@ -403,18 +424,29 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
   const persist = useCallback((current: DesignDocument): void => {
     // 공유 파일은 서버에 저장된다. 로컬 자동 저장본에 쓰면 공유 전 내 문서를 덮어쓰므로 쓰지 않는다.
     if (collab.file) return;
+    const generation = saveGeneration.current;
+    setSaveStatus('pending');
     void save(current).then((saved) => {
-      if (saved === null) return;
-      setSaveFailed(!saved);
-      if (!saved) setNotice(startup.store.kind === 'none' ? '이 브라우저는 저장소를 막아 자동 저장하지 않습니다. JSON 저장으로 파일을 보관하세요.' : '자동 저장 공간이 부족합니다. JSON 저장으로 파일을 보관하세요.');
+      if (saved === null || generation !== saveGeneration.current) return;
+      setSaveStatus(saved === true ? 'saved' : saved === 'conflict' ? 'conflict' : 'failed');
+      if (saved === 'conflict') setNotice('다른 탭에서 문서를 저장해 자동 저장을 중단했습니다. 현재 작업을 JSON으로 저장한 뒤 다시 열어 비교하세요.');
+      else if (!saved && !startup.saveBlocked) setNotice(startup.store.kind === 'none' ? '이 브라우저는 저장소를 막아 자동 저장하지 않습니다. JSON 저장으로 파일을 보관하세요.' : '자동 저장에 실패했습니다. JSON 저장으로 파일을 보관하세요.');
     });
-  }, [save, collab.file, startup.store]);
+  }, [save, collab.file, startup.store, startup.saveBlocked]);
 
   useEffect(() => {
+    // 시작 문서를 다시 쓰면 다른 탭의 저장과 충돌한다. 사용자가 실제로 수정한 뒤에만 저장한다.
+    if (saveGeneration.current === 0) return;
     // 드래그 중에는 포인터가 움직일 때마다 문서가 바뀐다. 전체 문서를 매번 직렬화하지 않고 드래그가 끝날 때 한 번 저장한다.
     if (drag.current) return;
     persist(doc);
   }, [doc, persist]);
+  useEffect(() => {
+    if (collab.file || saveGeneration.current === 0 || saveStatus === 'saved' || saveStatus === 'clean') return;
+    const warn = (event: BeforeUnloadEvent): void => { event.preventDefault(); event.returnValue = ''; };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [collab.file, saveStatus]);
   useEffect(() => { if (!doc.pages.some((item) => item.id === pageId)) setPageId(doc.pages[0]!.id); }, [doc, pageId]);
   useEffect(() => { zoomRef.current = zoom; }, [zoom]);
   useEffect(() => {
@@ -465,14 +497,19 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
       if (current.kind === 'move') {
         // Alt를 누르면 스냅 없이 옮긴다. 기준 거리는 화면 4px이 되도록 확대율로 나눈다.
         const raw = { x: (event.clientX - current.startX) / zoomRef.current, y: (event.clientY - current.startY) / zoomRef.current };
-        const snap = event.altKey ? { dx: raw.x, dy: raw.y, guides: [] } : snapMove(current.moving, current.others, raw.x, raw.y, 4 / zoomRef.current);
+        const snap = event.altKey || !snapEnabled ? { dx: raw.x, dy: raw.y, guides: [] } : snapMove(current.moving, current.others, raw.x, raw.y, 4 / zoomRef.current);
         setGuides(snap.guides);
         return moveMany(current.before, current.pageId, current.ids, round2(snap.dx), round2(snap.dy));
       }
       const node = pageOf(current.before, current.pageId).objects[current.id]!;
       if (current.kind === 'resize') {
         const delta = { x: (event.clientX - current.startX) / zoomRef.current, y: (event.clientY - current.startY) / zoomRef.current };
-        const box = resizeBox(node, current.handle, delta, event.shiftKey);
+        let box = resizeBox(node, current.handle, delta, event.shiftKey);
+        const [a, b, c, d] = node.transform;
+        if (snapEnabled && !event.altKey && !event.shiftKey && a === 1 && b === 0 && c === 0 && d === 1) {
+          const snapped = snapResize(box, current.handle, current.others, 4 / zoomRef.current);
+          box = snapped.box; setGuides(snapped.guides);
+        } else setGuides([]);
         // 크기 조절은 레이아웃이 자식을 다시 배치하는 모습을 바로 보여준다.
         return normalizeAfterEdit(current.before, composeTransactions(current.before, [
           (doc) => resizeShape(doc, current.pageId, current.id, box),
@@ -496,10 +533,20 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
       } catch (error) { setDoc(current.before); setNotice(message(error)); }
       persist(docRef.current);
     };
+    const onCancel = (): void => {
+      const current = drag.current;
+      drag.current = null; setGuides([]); setMarquee(null);
+      if (!current) return;
+      if ('before' in current) { setDoc(current.before); persist(current.before); }
+      if (current.kind === 'marquee') setSelectedIds(current.base);
+      if (current.kind === 'pan') setPan({ x: current.panX, y: current.panY });
+      setNotice('진행 중인 조작을 취소했습니다.');
+    };
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
-    return () => { window.removeEventListener('pointermove', onMove); window.removeEventListener('pointerup', onUp); };
-  }, [setDoc, persist, finalize, toWorld, commitPath]);
+    window.addEventListener('pointercancel', onCancel);
+    return () => { window.removeEventListener('pointermove', onMove); window.removeEventListener('pointerup', onUp); window.removeEventListener('pointercancel', onCancel); };
+  }, [setDoc, persist, finalize, toWorld, commitPath, snapEnabled]);
 
   useEffect(() => {
     const viewport = viewportRef.current;
@@ -700,10 +747,22 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
     const onKeyDown = (event: KeyboardEvent): void => {
       // 보기 모드에서는 보기 모드가 키를 처리한다. 편집 단축키(Delete 등)가 문서를 바꾸지 않게 막는다.
       if (viewerStart) return;
-      if ((event.ctrlKey || event.metaKey) && event.altKey && event.key === 'Enter') { event.preventDefault(); present(); return; }
-      const editing = event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement;
-      if (event.code === 'Space' && !event.repeat) { setSpaceHeld(true); if (!editing) event.preventDefault(); }
+      const editing = event.target instanceof HTMLElement && Boolean(event.target.closest('input, textarea, select, button, [contenteditable="true"]'));
       if (editing) return;
+      if (event.key === 'Escape' && drag.current) {
+        event.preventDefault();
+        const active = drag.current;
+        drag.current = null;
+        setGuides([]); setMarquee(null);
+        if ('before' in active) { setDoc(active.before); persist(active.before); }
+        if (active.kind === 'marquee') setSelectedIds(active.base);
+        if (active.kind === 'pan') setPan({ x: active.panX, y: active.panY });
+        setNotice('진행 중인 조작을 취소했습니다.');
+        return;
+      }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); openCommands(); return; }
+      if ((event.ctrlKey || event.metaKey) && event.altKey && event.key === 'Enter') { event.preventDefault(); present(); return; }
+      if (event.code === 'Space' && !event.repeat) { setSpaceHeld(true); event.preventDefault(); }
       const mod = event.ctrlKey || event.metaKey;
       // Alt를 누르는 순간에도 거리가 보이게 마지막 마우스 위치로 바로 잰다. 브라우저 메뉴로 초점이 가지 않게 막는다.
       if (event.key === 'Alt') { event.preventDefault(); const hover = lastHover.current; if (hover && tool === 'select' && !drag.current) setMeasureId(measureTargetAt(hover.element, hover.point)); return; }
@@ -711,6 +770,7 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
       if (pen && onPenKey(event)) return;
       if (pathEdit && onPathEditKey(event)) return;
       if (mod && event.altKey && BOOL_KEYS[key]) { event.preventDefault(); applyBoolean(BOOL_KEYS[key]!); return; }
+      if (mod && event.shiftKey && key === 'e') { event.preventDefault(); exportSelection({ format: 'png', scale: 2 }); return; }
       if (mod && key === 'e') { event.preventDefault(); flattenSelection(); return; }
       if (event.key === 'Enter' && selected && !mod) { event.preventDefault(); if (selected.type === 'text') setEditingId(selected.id); else startPathEdit(selected); return; }
       if (mod && key === 'z') { event.preventDefault(); if (event.shiftKey) redo(); else undo(); return; }
@@ -718,7 +778,6 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
       if (mod && event.altKey && key === 'k') { event.preventDefault(); makeComponent(); return; }
       if (mod && key === 'a') { event.preventDefault(); setTool('select'); setSelectedIds(selectAllIds(page, liveSelection)); return; }
       if (mod && key === 'd') { event.preventDefault(); duplicateSelection(); return; }
-      if (mod && event.shiftKey && key === 'e') { event.preventDefault(); exportSelection({ format: 'png', scale: 2 }); return; }
       if (event.altKey && !mod && liveSelection.length) {
         if (event.shiftKey && (key === 'h' || key === 'v')) { event.preventDefault(); distributeSelection(key === 'h' ? 'horizontal' : 'vertical'); return; }
         if (!event.shiftKey && ALIGN_KEYS[key]) { event.preventDefault(); alignSelection(ALIGN_KEYS[key]!); return; }
@@ -787,7 +846,7 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
       drag.current = { kind: 'rotate', before: docRef.current, pageId: page.id, id: node.id, pivot, startAngle: angleOf(pivot, point), baseAngle: rotationDegrees(node.transform) };
       return;
     }
-    drag.current = { kind: 'resize', startX: event.clientX, startY: event.clientY, before: docRef.current, pageId: page.id, id: node.id, handle: handle as Handle };
+    drag.current = { kind: 'resize', startX: event.clientX, startY: event.clientY, before: docRef.current, pageId: page.id, id: node.id, handle: handle as Handle, others: snapTargets(page, subtreeIds(page, [node.id])) };
   };
 
   /** 누른 도형 id. DOM 렌더러는 요소에서, Canvas 렌더러는 도형 모양으로 찾는다. 프레임 이름표 같은 DOM 위층이 먼저다. */
@@ -1007,6 +1066,16 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
     ]), `${node.id}:${Object.keys(patch).join(',')}`);
   };
 
+  const setMultiSize = (axis: 'width' | 'height', value: number): void => {
+    const ids = topLevelIds(page, liveSelection);
+    edit((current) => composeTransactions(current, ids.map((id) => (next) => {
+      const node = pageOf(next, page.id).objects[id];
+      if (!node) return EMPTY_TRANSACTION;
+      const box = { x: node.x, y: node.y, width: axis === 'width' ? value : node.width, height: axis === 'height' ? value : node.height };
+      return composeTransactions(next, [(doc) => resizeShape(doc, page.id, id, box), (doc) => fixSizingOnResize(doc, page.id, node, box)]);
+    })));
+  };
+
   const onLayerDrop = (dragId: string, targetId: string, position: DropPosition): void => {
     const target = page.objects[targetId];
     if (!target || subtreeIds(page, [dragId]).has(targetId)) return;
@@ -1023,12 +1092,16 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
 
 
   /** 이미지 바이트를 IndexedDB에 넣고 화면에 쓸 object URL을 만든다. 저장에 실패해도 이번 세션 화면에는 보이게 한다. */
-  const storeAssets = useCallback(async (records: readonly AssetRecord[]): Promise<void> => {
-    if (records.length === 0) return;
+  const storeAssets = useCallback(async (records: readonly AssetRecord[]): Promise<boolean> => {
+    if (records.length === 0) return true;
+    let saved = true;
     try { await putAssets(records); }
-    catch (error) { setNotice(`이미지 저장 실패: ${message(error)}. 새로고침하면 이미지가 사라질 수 있습니다.`); }
+    catch (error) { saved = false; setNotice(`이미지 저장 실패: ${message(error)}. 새로고침하면 이미지가 사라질 수 있습니다.`); }
+    if (saved) records.forEach((record) => savedAssetIds.current.add(record.id));
+    setMissingAssets((current) => { const next = new Set(current); for (const record of records) { if (saved) next.delete(record.id); else next.add(record.id); } return next; });
     for (const record of records) requestedAssets.current.add(record.id);
     setAssetUrls((current) => ({ ...current, ...Object.fromEntries(records.map((record) => [record.id, URL.createObjectURL(new Blob([record.bytes as unknown as ArrayBuffer], { type: record.mime }))])) }));
+    return saved;
   }, []);
 
   useEffect(() => {
@@ -1037,18 +1110,53 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
     if (missing.length === 0) return;
     missing.forEach((id) => requestedAssets.current.add(id));
     getAssets(missing)
-      .then((records) => setAssetUrls((current) => ({ ...current, ...Object.fromEntries(records.map((record) => [record.id, URL.createObjectURL(new Blob([record.bytes as unknown as ArrayBuffer], { type: record.mime }))])) })))
+      .then((records) => {
+        const found = new Set(records.map((record) => record.id));
+        setMissingAssets((current) => { const next = new Set(current); for (const id of missing) { if (found.has(id) || savedAssetIds.current.has(id)) next.delete(id); else next.add(id); } return next; });
+        setAssetUrls((current) => ({ ...current, ...Object.fromEntries(records.map((record) => [record.id, URL.createObjectURL(new Blob([record.bytes as unknown as ArrayBuffer], { type: record.mime }))])) }));
+      })
       .catch((error: unknown) => setNotice(`이미지 불러오기 실패: ${message(error)}`));
   }, [doc]);
+
+  useEffect(() => {
+    const account = collab.account;
+    const file = collab.file;
+    if (!account || !file || collab.status !== 'online') { setSharedAssetPending(0); return; }
+    const key = `${account.serverUrl}|${file.id}`;
+    if (sharedAssets.current.key !== key) sharedAssets.current = { key, uploaded: new Set(), warned: false };
+    setSharedAssetPending(referencedAssets(docRef.current).filter((id) => !sharedAssets.current.uploaded.has(id)).length);
+    let cancelled = false;
+    let busy = false;
+    const sync = async (): Promise<void> => {
+      if (busy || cancelled) return;
+      busy = true;
+      try {
+        await syncSharedAssetPass({
+          ids: referencedAssets(docRef.current), uploaded: sharedAssets.current.uploaded, readLocal: getAssets, saveLocal: storeAssets, cancelled: () => cancelled,
+          upload: async (asset) => { await collabApi(account.serverUrl, '/api/assets/put', { token: account.token, body: { fileId: file.id, asset: { id: asset.id, mime: asset.mime, base64: bytesToBase64(asset.bytes) } } }); },
+          download: async (ids) => { const result = await collabApi<{ assets: Array<{ id: string; mime: string; base64: string }> }>(account.serverUrl, '/api/assets/get', { token: account.token, body: { fileId: file.id, ids } }); return result.assets.map((asset) => ({ id: asset.id, mime: asset.mime, bytes: base64ToBytes(asset.base64) })); }
+        });
+        if (!cancelled) setSharedAssetPending(referencedAssets(docRef.current).filter((id) => !sharedAssets.current.uploaded.has(id)).length);
+        sharedAssets.current.warned = false;
+      } catch (error) {
+        if (!cancelled && !sharedAssets.current.warned) { sharedAssets.current.warned = true; setNotice(`공유 이미지 동기화 실패: ${message(error)}. 연결을 확인하세요.`); }
+      } finally { busy = false; }
+    };
+    void sync();
+    const timer = window.setInterval(() => { void sync(); }, 5000);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [collab.account, collab.file, collab.status, sharedAssetKey, storeAssets]);
 
   /** JSON 저장 파일에는 이미지 바이트를 base64로 넣는다. 다른 브라우저에서 열어도 이미지가 보이게 하기 위해서다. */
   const saveJson = async (): Promise<void> => {
     const current = docRef.current;
+    const ids = referencedAssets(current);
     let records: AssetRecord[] = [];
-    try { records = await getAssets(referencedAssets(current)); }
+    try { records = await getAssets(ids); }
     catch (error) { setNotice(`이미지 읽기 실패: ${message(error)}. 이미지 없이 저장합니다.`); }
     const assets = Object.fromEntries(records.map((record) => [record.id, { mime: record.mime, base64: bytesToBase64(record.bytes) }]));
     download(`${current.name || 'design'}.json`, JSON.stringify({ ...current, ...(records.length ? { assets } : {}) }, null, 2), 'application/json');
+    if (records.length < ids.length) setNotice(`JSON을 저장했지만 이미지 ${ids.length - records.length}개가 누락되었습니다. 원본 이미지를 다시 연결한 뒤 저장하세요.`);
   };
 
   const pickImage = async (event: ChangeEvent<HTMLInputElement>): Promise<void> => {
@@ -1133,6 +1241,14 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
     if (edit((current) => addPage(current, emptyPage(id, `Page ${current.pages.length + 1}`)))) { setPageId(id); setSelectedIds([]); }
   };
 
+  const createBlankDocument = (): void => {
+    const blank: DesignDocument = { version: 5, name: 'Untitled design', pages: [emptyPage(crypto.randomUUID(), 'Page 1')], components: {}, tokens: {} };
+    if (edit((current) => replaceDocument(current, blank))) {
+      setPageId(blank.pages[0]!.id); setSelectedIds([]); setShowGettingStarted(false);
+      setNotice('새 문서를 만들었습니다. Ctrl+Z로 이전 문서로 돌아갈 수 있습니다.');
+    }
+  };
+
   /** 페이지를 지우고, 보던 페이지였으면 바로 옆 페이지로 옮겨 간다. */
   const removePage = (id: string): void => {
     const pages = docRef.current.pages;
@@ -1145,8 +1261,7 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
 
   const openFile = async (event: ChangeEvent<HTMLInputElement>): Promise<void> => {
     const file = event.target.files?.[0]; if (!file) return;
-    // 공유 파일 위에 다른 파일을 열면 모든 참여자의 문서가 바뀐다. 공유 파일을 닫고 로컬 문서로 연다.
-    if (collab.file) { collab.disconnect(); setNotice('공유 파일을 닫고 로컬 문서로 엽니다.'); }
+    setNotice(`${file.name}을(를) 읽는 중입니다…`);
     try {
       if (file.name.toLowerCase().endsWith('.fig')) {
         const fig = readFigFile(new Uint8Array(await file.arrayBuffer()));
@@ -1157,12 +1272,15 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
         setFigFrames(entries);
         setFigListIsNodes(!frames.length);
         setPendingFig(file);
+        setImportError('');
         // 후보가 하나뿐이면 바로 고른다.
         setFigInput(entries.length === 1 ? entries[0]!.id : '');
       } else {
         const raw = await file.text();
         const loaded = parseDocument(raw);
-        await storeAssets(embeddedAssets(raw));
+        if (!(await storeAssets(embeddedAssets(raw)))) throw new Error('파일의 이미지를 저장하지 못했습니다. 브라우저 저장 공간을 확인하세요.');
+        // 성공적으로 읽은 뒤에만 공유 세션을 닫는다.
+        if (collab.file) collab.disconnect();
         edit((current) => replaceDocument(current, loaded)); setPageId(loaded.pages[0]!.id); setSelectedIds([]); fitCanvas(loaded.pages[0]!);
         setNotice(`${file.name}을(를) 열었습니다.`);
       }
@@ -1176,7 +1294,7 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
   /** 비교한 수정본을 반영한다. 바뀌는 것은 그 프레임 트리와 메인 컴포넌트뿐이고, undo 한 번으로 되돌아간다. 퍼블리셔가 정한 역할·잠금·프로토타입은 남는다. */
   const applyImport = async (entry: { diff: ImportDiff; imported: FigImportResult; id: string }): Promise<void> => {
     try {
-      await storeAssets(entry.imported.assets);
+      if (!(await storeAssets(entry.imported.assets))) throw new Error('가져온 이미지를 저장하지 못했습니다. 브라우저 저장 공간을 확인하세요.');
       edit((current) => replaceDocument(current, mergeRevision(current, entry.imported.document, entry.id)));
       const target = pageWith(docRef.current, entry.id);
       if (target) setPageId(target.id);
@@ -1187,10 +1305,11 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
   };
 
   const importPendingFig = async (): Promise<void> => {
-    if (!pendingFig) return;
+    if (!pendingFig || importing) return;
     // 쉼표로 여러 화면을 고를 수 있다(링크 하나 또는 1:2, 3:4 형식).
     const ids = [...new Set(figInput.split(',').map((part) => figmaNodeId(part.trim())).filter((item): item is string => Boolean(item)))];
-    if (!ids.length) { setNotice('Figma 링크의 node-id 또는 779:23219 형식의 ID를 입력하세요. 여러 화면은 쉼표로 구분합니다.'); return; }
+    if (!ids.length) { setImportError('Figma 링크의 node-id 또는 779:23219 형식의 ID를 입력하세요. 여러 화면은 쉼표로 구분합니다.'); return; }
+    setImportError('');
     setImporting(true);
     try {
       const fig = figDocRef.current ?? readFigFile(new Uint8Array(await pendingFig.arrayBuffer()));
@@ -1198,7 +1317,7 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
       const imported = roots.length > 1 ? importFigNodes(fig, roots) : importFigNode(fig, roots[0]!);
       await finishImport(imported, roots[0]!, roots.length);
       closeFigImport();
-    } catch (error) { setNotice(`가져오기 실패: ${message(error)}`); }
+    } catch (error) { setImportError(`가져오기 실패: ${message(error)}. 입력을 확인하고 다시 시도하세요.`); }
     finally { setImporting(false); }
   };
 
@@ -1208,6 +1327,9 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
    */
   const finishImport = async (imported: FigImportResult, id: string, screens = 1): Promise<void> => {
     const first = imported.document.pages[0]!;
+    // 에셋 저장에 실패하면 기존 공유 세션을 유지한다.
+    if (!(await storeAssets(imported.assets))) throw new Error('가져온 이미지를 저장하지 못했습니다. 브라우저 저장 공간을 확인하세요.');
+    if (collab.file) collab.disconnect();
     // 수정본 비교는 프레임 하나를 다시 가져올 때만 한다. 여러 화면을 함께 가져오면 문서를 새로 연다.
     const current = screens === 1 ? pageWith(docRef.current, id) : null;
     const diff = current ? diffImport(current, first, id) : null;
@@ -1218,7 +1340,6 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
       if (existing.length) setSelectedIds(existing);
       return;
     }
-    await storeAssets(imported.assets);
     setImportReport(imported.report);
     edit((current) => replaceDocument(current, imported.document)); setPageId(first.id); setSelectedIds([id]); fitCanvas(first);
     const links = walkPage(first).reduce((count, node) => count + (node.interactions?.length ?? 0), 0);
@@ -1227,7 +1348,6 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
 
   /** Figma 링크로 받은 프레임을 가져온다. 공유 파일 위에서는 .fig 열기처럼 공유 파일을 닫고 로컬 문서로 연다. */
   const importFromLink = async (fig: FigDocument, rootId: string): Promise<void> => {
-    if (collab.file) { collab.disconnect(); setNotice('공유 파일을 닫고 로컬 문서로 엽니다.'); }
     await finishImport(importFigNode(fig, rootId), rootId);
     setLinkOpen(false);
   };
@@ -1256,14 +1376,27 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
   };
   const closePlugin = useStable(() => setRunningPlugin(null));
 
+  const commands = [
+    ...TOOLS.map((item) => ({ name: `${item.label} 도구`, shortcut: item.shortcut, run: () => setTool(item.id) })),
+    { name: '파일 열기', shortcut: '', run: () => fileRef.current?.click() },
+    { name: 'JSON 저장', shortcut: '', run: () => { void saveJson(); } },
+    { name: '전체 맞춤', shortcut: 'Shift+1', run: () => fitCanvas(page) },
+    { name: '실행 취소', shortcut: 'Ctrl+Z', run: undo },
+    { name: '다시 실행', shortcut: 'Ctrl+Shift+Z', run: redo },
+    { name: '보기 모드', shortcut: 'Ctrl+Alt+Enter', run: present }
+  ].filter((item) => `${item.name} ${item.shortcut}`.toLocaleLowerCase().includes(commandQuery.trim().toLocaleLowerCase()));
+
   return (
-    <div className="app-shell">
+    <div className={`app-shell${showGettingStarted ? ' has-start-guide' : ''}`}>
       <header className="topbar">
         <div className="brand"><span className="brand-mark">◆</span><span>Canvas Studio</span></div>
-        <div className="file-info"><input aria-label="문서 이름" value={collab.file ? collab.file.name : doc.name} disabled={Boolean(collab.file)} title={collab.file ? '공유 파일 이름은 서버에서 정합니다' : undefined} onChange={(event) => setDoc({ ...docRef.current, name: event.target.value })} /><span className={`saved-dot ${saveFailed ? 'failed' : ''}`} /> <span>{saveFailed ? '저장 실패' : '자동 저장됨'}</span></div>
+        <div className="file-info"><input aria-label="문서 이름" value={collab.file ? collab.file.name : doc.name} disabled={Boolean(collab.file)} title={collab.file ? '공유 파일 이름은 서버에서 정합니다' : undefined} onChange={(event) => setDoc({ ...docRef.current, name: event.target.value })} /><span className={`saved-dot ${collab.file ? 'pending' : saveStatus}`} /> <span role="status" aria-live="polite">{collab.file ? '공유 문서' : saveStatus === 'conflict' ? '다른 탭과 충돌' : saveStatus === 'failed' ? '저장 실패' : saveStatus === 'pending' ? '저장 중' : saveStatus === 'clean' ? '저장 전' : '자동 저장됨'}</span></div>
         <div className="top-actions">
           <PresenceBar collab={collab} onOpen={() => setShareOpen(true)} />
           <button onClick={() => setPluginsOpen(true)}>플러그인</button>
+          <button onClick={() => setShowGettingStarted((shown) => !shown)} aria-expanded={showGettingStarted}>시작 안내</button>
+          <button onClick={openCommands} title="명령 검색 (Ctrl+K)">명령 검색</button>
+          <button onClick={() => setCompareOpen(true)}>화면 비교</button>
           <button onClick={() => fileRef.current?.click()}>열기</button>
           <button onClick={() => setLinkOpen(true)}>Figma 링크</button>
           <button onClick={() => { void saveJson(); }}>JSON 저장</button>
@@ -1274,11 +1407,20 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
         </div>
       </header>
 
+      {showGettingStarted ? <section className="getting-started" aria-label="시작 안내">
+        <div><strong>Canvas Studio 시작하기</strong><p>예제의 요소를 선택해 수정하거나 JSON·Figma 파일을 열어 시작하세요. 저장 상태를 확인하고 JSON 저장으로 별도 복사본도 보관할 수 있습니다.</p></div>
+        <button onClick={() => { setShowGettingStarted(false); fileRef.current?.click(); }}>파일 열기</button>
+        <button disabled={Boolean(collab.file)} title={collab.file ? '공유 문서를 닫은 뒤 새 문서를 만드세요' : '빈 문서 만들기'} onClick={createBlankDocument}>새 문서</button>
+        <button onClick={() => setShowGettingStarted(false)}>예제 편집</button>
+        <button aria-label="시작 안내 닫기" onClick={() => setShowGettingStarted(false)}>×</button>
+      </section> : null}
+
       <div className="toolbar">
         <div className="tool-list">{TOOLS.map((item) => <button key={item.id} className={`tool-button ${tool === item.id ? 'active' : ''}`} title={`${item.label} (${item.shortcut})`} aria-label={item.label} onClick={() => setTool(item.id)}><span>{item.icon}</span><small>{item.label}</small></button>)}</div>
         <span className="toolbar-divider" />
         <button title="실행 취소 (Ctrl+Z)" disabled={history.current.past.length === 0} onClick={undo}>↶</button>
         <button title="다시 실행 (Ctrl+Shift+Z)" disabled={history.current.future.length === 0} onClick={redo}>↷</button>
+        <button className={`snap-toggle ${snapEnabled ? 'active' : ''}`} aria-label="이동 스냅" aria-pressed={snapEnabled} title="이동 스냅 켜기/끄기 (Alt를 누르는 동안 임시 해제)" onClick={() => setSnapEnabled((enabled) => !enabled)}>⌁</button>
         <span className="toolbar-hint">Ctrl + 휠 확대 · Space + 드래그 이동 · Ctrl+G 그룹 · Alt 스냅 끄기</span>
       </div>
 
@@ -1292,7 +1434,7 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
           </div>
           {leftTab === 'comments' && collab.file ? <CommentsPanel collab={collab} page={page} draft={commentDraft} activeId={activeComment} onCancelDraft={() => setCommentDraft(null)} onFocus={focusComment} />
           : leftTab !== 'assets' ? <LayersPanel page={page} selectedIds={liveSelection} onSelect={onLayerSelect} onToggle={onLayerToggle} onDrop={onLayerDropStable} onRename={renameLayer} />
-            : <AssetsPanel doc={doc} onInsert={insertInstance}
+            : <AssetsPanel doc={doc} missingAssets={missingAssets} onChangeMode={(mode) => edit((current) => setTokenMode(current, mode))} onSelectMissing={(pageId, nodeId) => { setPageId(pageId); setSelectedIds([nodeId]); setRightTab('design'); fitCanvas(pageOf(docRef.current, pageId)); setNotice('오른쪽 채우기에서 이미지를 다시 선택하세요.'); }} onInsert={insertInstance}
               onAddToken={(type) => { const id = crypto.randomUUID(); edit((current) => setToken(current, { id, type, name: `${type === 'color' ? 'Color' : 'Number'} ${Object.keys(current.tokens).length + 1}`, value: type === 'color' ? '#5369f8' : 8 })); }}
               onChangeToken={(token) => edit((current) => setToken(current, token), `token:${token.id}`)}
               onDeleteToken={(id) => edit((current) => removeToken(current, id))} />}
@@ -1332,7 +1474,7 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
               onChange={(interactions) => edit((current) => updateShape(current, page.id, selected.id, { interactions: interactions.length ? interactions : undefined }), `${selected.id}:interactions`)}
               onFixedScroll={(fixed) => edit((current) => updateShape(current, page.id, selected.id, { fixedScroll: fixed || undefined }))}
               onPresent={present} />
-            : <div className="nothing-selected"><span>▶</span><strong>프로토타입</strong><p>요소를 선택해 클릭·마우스·지연 트리거를 연결하고, 보기 모드로 실행합니다.</p><button className="wide-action" onClick={present}>▶ 보기 모드로 실행</button></div>)
+            : <div className="prototype-overview"><strong>프로토타입</strong><p>요소를 선택해 상호작용을 연결하고 보기 모드로 실행합니다.</p><button className="wide-action" onClick={present}>▶ 보기 모드로 실행</button>{prototypeWarnings.length ? <section className="prototype-warnings" aria-label="연결 문제"><strong>연결 확인 필요 ({prototypeWarnings.length}건)</strong><ul>{prototypeWarnings.slice(0, 50).map((issue, index) => <li key={`${issue.nodeId}:${issue.interactionIndex}:${index}`}><button onClick={() => { setSelectedIds([issue.nodeId]); setTool('select'); }}>{page.objects[issue.nodeId]?.name ?? issue.nodeId}</button>: {issue.message}</li>)}</ul>{prototypeWarnings.length > 50 ? <p>처음 50건을 표시합니다.</p> : null}</section> : <p>이 페이지에 발견된 연결 문제가 없습니다.</p>}</div>)
           : selected ? <PropertiesPanel key={selected.id} node={selected} parent={selected.parentId ? page.objects[selected.parentId] : undefined}
             header={<ComponentSection doc={doc} page={page} node={selected} onCreate={makeComponent} onSwitchVariant={(componentId) => switchInstanceVariant(selected.id, componentId)} onGoToMain={() => goToMain(selected)} onReset={() => edit((current) => resetOverrides(current, page.id, selected.id))} onDetach={() => edit((current) => detachInstance(current, page.id, selected.id))} props={propActions} />}
             path={<><PathSection node={selected} onOp={(op) => edit((current) => updateShape(current, page.id, selected.id, { boolOp: op, name: op[0]!.toUpperCase() + op.slice(1) }))} onFlatten={flattenSelection} onEditPath={() => startPathEdit(selected)} />{selected.mask ? <button className="wide-action" title="Ctrl+Alt+M" onClick={maskSelection}>◐ 마스크 해제</button> : null}</>}
@@ -1343,23 +1485,29 @@ export function App({ startup }: { startup: Startup }): JSX.Element {
             onOpenCode={() => setCodeOpen(true)}
             onDelete={deleteSelection}
             exportRow={<ExportImageRow onExport={exportSelection} />} />
-            : liveSelection.length > 1 ? <div className="nothing-selected"><span>⧉</span><strong>{liveSelection.length}개 선택됨</strong><p>Ctrl+G로 묶거나 Delete로 지울 수 있습니다.</p><button className="wide-action" onClick={groupSelection}>그룹으로 묶기</button><button className="wide-action" title="맨 아래 요소가 위 요소들을 자릅니다 (Ctrl+Alt+M)" onClick={maskSelection}>◐ 마스크로 쓰기</button><BooleanButtons onApply={applyBoolean} /><ExportImageRow onExport={exportSelection} />{liveSelection.every((id) => page.objects[id]?.mainInstance) ? <button className="wide-action" onClick={combineSelection}>⬖ variant로 묶기</button> : null}</div>
+            : liveSelection.length > 1 ? <div className="nothing-selected"><span>⧉</span><strong>{liveSelection.length}개 선택됨</strong><MultiSizeFields key={liveSelection.join("|")} nodes={topLevelIds(page, liveSelection).map((id) => page.objects[id]!)} onCommit={setMultiSize} /><p>Ctrl+G로 묶거나 Delete로 지울 수 있습니다.</p><button className="wide-action" onClick={groupSelection}>그룹으로 묶기</button><button className="wide-action" title="맨 아래 요소가 위 요소들을 자릅니다 (Ctrl+Alt+M)" onClick={maskSelection}>◐ 마스크로 쓰기</button><BooleanButtons onApply={applyBoolean} /><ExportImageRow onExport={exportSelection} />{liveSelection.every((id) => page.objects[id]?.mainInstance) ? <button className="wide-action" onClick={combineSelection}>⬖ variant로 묶기</button> : null}</div>
             : <div className="nothing-selected"><span>◈</span><strong>선택된 요소가 없습니다</strong><p>캔버스나 레이어에서 요소를 선택하면 속성이 표시됩니다.</p></div>}
         </aside>
       </div>
 
       {pluginsOpen ? <PluginManager onRun={setRunningPlugin} onClose={() => setPluginsOpen(false)} /> : null}
+      {compareOpen ? <ImageComparePanel onClose={() => setCompareOpen(false)} /> : null}
+      {commandsOpen ? <div className="modal-backdrop" onPointerDown={closeCommands}><section className="command-modal" role="dialog" aria-modal="true" aria-label="명령 검색" onPointerDown={(event) => event.stopPropagation()} onKeyDown={(event) => { trapDialogFocus(event); if (event.key === 'Escape') { event.stopPropagation(); closeCommands(); } }}>
+        <div className="command-heading"><strong>명령 검색</strong><button aria-label="명령 검색 닫기" onClick={closeCommands}>×</button></div>
+        <input autoFocus aria-label="명령 검색어" placeholder="도구 또는 명령 검색" value={commandQuery} onChange={(event) => setCommandQuery(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && commands[0]) { event.preventDefault(); closeCommands(); commands[0].run(); } else if (event.key === 'ArrowDown') { event.preventDefault(); commandResultsRef.current?.querySelector<HTMLButtonElement>('button')?.focus(); } }} />
+        <div className="command-results" ref={commandResultsRef} onKeyDown={(event) => { if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return; const buttons = [...event.currentTarget.querySelectorAll('button')]; const index = buttons.indexOf(document.activeElement as HTMLButtonElement); if (index < 0 || !buttons.length) return; event.preventDefault(); buttons[(index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length]?.focus(); }}>{commands.length ? commands.map((item) => <button key={item.name} onClick={() => { closeCommands(); item.run(); }}><span>{item.name}</span><kbd>{item.shortcut}</kbd></button>) : <p>일치하는 명령이 없습니다.</p>}</div>
+      </section></div> : null}
       {runningPlugin ? <PluginPanel key={runningPlugin.id} plugin={runningPlugin} host={pluginHost} doc={doc} selection={liveSelection} onClose={closePlugin} /> : null}
       {shareOpen ? <ShareModal collab={collab} documentName={doc.name} onUpload={(name) => collab.upload(name, docRef.current)} onClose={() => setShareOpen(false)} /> : null}
       {viewerStart ? <Viewer page={page} start={viewerStart} resolveAsset={(assetId) => assetUrls[assetId] ?? null} onClose={() => setViewerStart(null)} /> : null}
 
-      <footer className="statusbar"><span>{notice}{recovery.length ? <button className="recovery-link" onClick={downloadRecovery}>복구본 다운로드{recovery.length > 1 ? ` (${recovery.length}개)` : ''}</button> : null}</span><button className="renderer-toggle" title="렌더러 바꾸기: 자동(보이는 도형 3,000개 초과 시 Canvas) → DOM → Canvas" onClick={cycleRenderer}>{useCanvas ? 'Canvas' : 'DOM'}{rendererPref === 'auto' ? ' (자동)' : ''}</button> <span>{shapeCount} layers · {selected ? selected.name : liveSelection.length > 1 ? `${liveSelection.length}개 선택` : '선택 없음'}</span></footer>
+      <footer className="statusbar"><span>{saveStatus === 'conflict' && !collab.file ? '다른 탭에서 저장했습니다. 현재 작업을 JSON으로 저장한 뒤 다시 열어 비교하세요.' : notice}{collab.file && sharedAssetPending > 0 ? ` · 공유 이미지 ${sharedAssetPending}개 동기화 대기` : ''}{recovery.length ? <button className="recovery-link" onClick={downloadRecovery}>복구본 다운로드{recovery.length > 1 ? ` (${recovery.length}개)` : ''}</button> : null}</span><button className="renderer-toggle" title="렌더러 바꾸기: 자동(보이는 도형 3,000개 초과 시 Canvas) → DOM → Canvas" onClick={cycleRenderer}>{useCanvas ? 'Canvas' : 'DOM'}{rendererPref === 'auto' ? ' (자동)' : ''}</button> <span>{shapeCount} layers · {selected ? selected.name : liveSelection.length > 1 ? `${liveSelection.length}개 선택` : '선택 없음'}</span></footer>
 
       {linkOpen ? <FigmaLinkModal onImport={importFromLink} onClose={() => setLinkOpen(false)} /> : null}
-      {pendingFig ? <div className="modal-backdrop"><section className="import-modal"><header><strong>Figma 프레임 가져오기</strong><button aria-label="닫기" onClick={closeFigImport}>×</button></header><p>{pendingFig.name}</p>{figListIsNodes ? <p className="import-notice" role="status">이 파일의 페이지 맨 위에는 프레임이 없습니다. {figFrames.length ? '아래 목록에서 맨 위 도형을 고르거나 ' : ''}가져올 노드의 Figma 링크나 node-id(예: 1:2)를 입력하세요.</p> : null}{figFrames.length ? <label className="field full"><span>{figListIsNodes ? `페이지 맨 위 도형 (${figFrames.length}개)` : `파일 안의 프레임 (${figFrames.length}개)`}</span><select value={figFrames.some((frame) => frame.id === figmaNodeId(figInput)) ? figmaNodeId(figInput)! : ''} onChange={(event) => setFigInput(event.target.value)}><option value="">{figListIsNodes ? '도형 고르기' : '프레임 고르기'}</option>{[...new Set(figFrames.map((frame) => frame.page))].map((pageName) => <optgroup key={pageName} label={pageName}>{figFrames.filter((frame) => frame.page === pageName).map((frame) => <option key={frame.id} value={frame.id}>{frame.name} · {figListIsNodes ? `${frame.type} · ` : ''}{frame.width}×{frame.height}{figListIsNodes ? ` · ${frame.id}` : ''}</option>)}</optgroup>)}</select></label> : null}<label className="field full"><span>또는 Figma 링크·node-id</span><input autoFocus placeholder="https://www.figma.com/design/...?node-id=779-23219" value={figInput} onChange={(event) => setFigInput(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void importPendingFig(); }} /></label><label className="field full check"><input type="checkbox" checked={figLinked} onChange={(event) => setFigLinked(event.target.checked)} /><span>연결된 화면 함께 가져오기 (버튼의 프로토타입 연결이 가리키는 화면)</span></label><small>여러 화면은 node-id를 쉼표로 구분합니다(1:2, 3:4). 현재 프레임의 노드와 참조 컴포넌트를 로컬에서 읽습니다. 이미지·그라디언트·일부 벡터와 override의 표현은 아직 근사치입니다.</small><footer><button onClick={closeFigImport}>취소</button><button className="primary" disabled={importing} onClick={() => void importPendingFig()}>{importing ? '가져오는 중…' : '가져오기'}</button></footer></section></div> : null}
+      {pendingFig ? <div className="modal-backdrop"><section className="import-modal"><header><strong>Figma 프레임 가져오기</strong><button aria-label="닫기" onClick={closeFigImport}>×</button></header><p>{pendingFig.name}</p>{importError ? <p className="import-notice" role="alert">{importError}</p> : null}{figListIsNodes ? <p className="import-notice" role="status">이 파일의 페이지 맨 위에는 프레임이 없습니다. {figFrames.length ? '아래 목록에서 맨 위 도형을 고르거나 ' : ''}가져올 노드의 Figma 링크나 node-id(예: 1:2)를 입력하세요.</p> : null}{figFrames.length ? <label className="field full"><span>{figListIsNodes ? `페이지 맨 위 도형 (${figFrames.length}개)` : `파일 안의 프레임 (${figFrames.length}개)`}</span><select value={figFrames.some((frame) => frame.id === figmaNodeId(figInput)) ? figmaNodeId(figInput)! : ''} onChange={(event) => setFigInput(event.target.value)}><option value="">{figListIsNodes ? '도형 고르기' : '프레임 고르기'}</option>{[...new Set(figFrames.map((frame) => frame.page))].map((pageName) => <optgroup key={pageName} label={pageName}>{figFrames.filter((frame) => frame.page === pageName).map((frame) => <option key={frame.id} value={frame.id}>{frame.name} · {figListIsNodes ? `${frame.type} · ` : ''}{frame.width}×{frame.height}{figListIsNodes ? ` · ${frame.id}` : ''}</option>)}</optgroup>)}</select></label> : null}<label className="field full"><span>또는 Figma 링크·node-id</span><input autoFocus placeholder="https://www.figma.com/design/...?node-id=779-23219" value={figInput} onChange={(event) => setFigInput(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void importPendingFig(); }} /></label><label className="field full check"><input type="checkbox" checked={figLinked} onChange={(event) => setFigLinked(event.target.checked)} /><span>연결된 화면 함께 가져오기 (버튼의 프로토타입 연결이 가리키는 화면)</span></label><small>여러 화면은 node-id를 쉼표로 구분합니다(1:2, 3:4). 현재 프레임의 노드와 참조 컴포넌트를 로컬에서 읽습니다. 이미지·그라디언트·일부 벡터와 override의 표현은 아직 근사치입니다.</small><footer><button onClick={closeFigImport}>취소</button><button className="primary" disabled={importing} onClick={() => void importPendingFig()}>{importing ? '가져오는 중…' : '가져오기'}</button></footer></section></div> : null}
       {pendingDiff ? <DiffDialog entry={pendingDiff} onSelect={(id) => { if (page.objects[id]) setSelectedIds([id]); }} onApply={() => void applyImport(pendingDiff)} onSkip={() => { setPendingDiff(null); setNotice('수정본을 반영하지 않았습니다. 문서는 그대로입니다.'); }} /> : null}
 
-      {importReport ? <ImportReportModal report={importReport} onClose={() => setImportReport(null)} onDownload={() => download('import-report.json', JSON.stringify(importReport, null, 2), 'application/json')} /> : null}
+      {importReport ? <ImportReportModal report={importReport} onClose={() => setImportReport(null)} onDownload={() => download('import-report.json', JSON.stringify(importReport, null, 2), 'application/json')} canSelect={(id) => Boolean(pageWith(doc, id))} onSelect={(id) => { const found = pageWith(docRef.current, id); if (!found) return; setPageId(found.id); setSelectedIds([id]); setTool('select'); fitCanvas(found); setImportReport(null); }} /> : null}
 
       {codeOpen && exported ? <div className="modal-backdrop" onPointerDown={() => setCodeOpen(false)}><section className="code-modal" onPointerDown={(event) => event.stopPropagation()}><header><div><strong>{exported.name}.tsx · {exported.cssFile}</strong><span>선택한 요소의 React/TypeScript 초안과 CSS. 태그는 레이어 이름으로, 토큰은 CSS 변수로 나옵니다.</span></div><button aria-label="닫기" onClick={() => setCodeOpen(false)}>×</button></header>
         <div className="code-tabs" role="tablist">{(['tsx', 'css'] as const).map((tab) => <button key={tab} role="tab" aria-selected={codeTab === tab} className={codeTab === tab ? 'active' : ''} onClick={() => setCodeTab(tab)}>{tab === 'tsx' ? `${exported.name}.tsx` : exported.cssFile}</button>)}</div>

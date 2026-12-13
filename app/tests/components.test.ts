@@ -1,8 +1,12 @@
 import { describe, expect, it } from 'vitest';
+import { transformSync } from 'esbuild';
 import { parseDocument, sampleDocument, solid, walkPage, type DesignDocument } from '../src/model';
-import { addShape, applyChanges, deleteShape, moveShapes, resizeShape, setToken, updateShape, type Transaction } from '../src/changes';
+import { addShape, applyChanges, deleteShape, moveShapes, reparentShape, resizeShape, rotateShape, setToken, setTokenMode, updateShape, type Transaction } from '../src/changes';
 import { applyToken, combineAsVariants, createComponent, createInstance, detachInstance, resetOverrides, switchVariant } from '../src/components';
+import { exportTsx } from '../src/export';
+import { tokenVars, withTokens } from '../src/exportCss';
 import { normalizeAfterEdit } from '../src/normalize';
+import { addComponentProp, setInstanceProp, updateComponentProp } from '../src/componentProps';
 
 const PAGE = 'page-1';
 const page = (doc: DesignDocument) => doc.pages[0]!;
@@ -123,9 +127,114 @@ describe('variants', () => {
     expect(node(next, 'b2')).toMatchObject({ componentId: 'c-disabled', x: 600, fills: solid('#cccccc') });
     expect(node(next, 'b2/disabled-label')).toMatchObject({ text: 'Save', touched: ['content'] });
   });
+
+  it('retains matching component property values across variant switches and save/reopen', () => {
+    let doc = buttonSet();
+    doc = apply(doc, addComponentProp(doc, PAGE, 'primary-label', 'text', 'Label', 'shared-label'));
+    doc = apply(doc, addComponentProp(doc, PAGE, 'disabled-label', 'text', 'Label', 'shared-label'));
+    doc = apply(doc, createInstance(doc, PAGE, 'c-primary', { parentId: null, x: 600, y: 700 }, () => 'first').tx);
+    doc = apply(doc, setInstanceProp(doc, PAGE, 'first', 'shared-label', 'Continue'));
+    const swapped = switchVariant(doc, PAGE, 'first', 'c-disabled', () => 'second');
+    doc = apply(doc, swapped.tx);
+    doc = apply(doc, updateComponentProp(doc, 'c-disabled', 'shared-label', { defaultValue: 'Updated main' }));
+    expect(node(doc, 'second').propValues).toEqual({ 'shared-label': 'Continue' });
+    expect(node(doc, 'second/disabled-label').text).toBe('Continue');
+    expect(parseDocument(JSON.stringify(doc)).pages[0]!.objects['second/disabled-label']!.text).toBe('Continue');
+  });
+});
+
+describe('nested instance replacement', () => {
+  it('preserves a replacement across main edits, target edits, save, undo and reset', () => {
+    let doc = sampleDocument();
+    for (const [id, x, color] of [['icon-a', 1000, '#111111'], ['icon-b', 1100, '#222222']] as const) {
+      doc = apply(doc, addShape(doc, PAGE, { id, name: id, type: 'frame', parentId: null, x, y: 0, width: 40, height: 40, fills: solid(color) }));
+      doc = apply(doc, addShape(doc, PAGE, { id: `${id}-child`, name: 'symbol', type: 'rectangle', parentId: id, x: x + 5, y: 5, width: 10, height: 10, fills: solid(color) }));
+      doc = apply(doc, createComponent(doc, PAGE, id, `component-${id}`));
+    }
+    doc = apply(doc, addShape(doc, PAGE, { id: 'host', name: 'Host', type: 'frame', parentId: null, x: 1000, y: 100, width: 200, height: 100, fills: [] }));
+    doc = apply(doc, createInstance(doc, PAGE, 'component-icon-a', { parentId: 'host', x: 1010, y: 110 }, () => 'host-icon').tx);
+    doc = apply(doc, createComponent(doc, PAGE, 'host', 'host-component'));
+    doc = apply(doc, createInstance(doc, PAGE, 'host-component', { parentId: null, x: 1300, y: 100 }, () => 'host-instance').tx);
+    const original = doc;
+    const swap = switchVariant(doc, PAGE, 'host-instance/host-icon', 'component-icon-b', () => 'replacement');
+    const full = normalizeAfterEdit(doc, swap.tx);
+    doc = applyChanges(doc, full.redo);
+    expect(node(doc, 'replacement')).toMatchObject({ componentId: 'component-icon-b', shapeRef: 'host-icon', instanceSwap: true });
+    expect(applyChanges(doc, full.undo)).toEqual(original);
+    doc = apply(doc, updateShape(doc, PAGE, 'host', { name: 'Updated host' }));
+    expect(node(doc, 'replacement').componentId).toBe('component-icon-b');
+    const beforeMove = node(doc, 'replacement/icon-b-child').x;
+    doc = apply(doc, moveShapes(doc, PAGE, 'host-icon', 10, 0));
+    expect(node(doc, 'replacement/icon-b-child').x).toBe(beforeMove + 10);
+    doc = apply(doc, updateShape(doc, PAGE, 'icon-b-child', { fills: solid('#abcdef') }));
+    expect(node(doc, 'replacement/icon-b-child').fills).toEqual(solid('#abcdef'));
+    const beforeRotate = node(doc, 'replacement/icon-b-child').transform;
+    doc = apply(doc, rotateShape(doc, PAGE, 'host-icon', 90));
+    expect(node(doc, 'replacement/icon-b-child').transform).not.toEqual(beforeRotate);
+    expect(parseDocument(JSON.stringify(doc))).toEqual(doc);
+    const bad = JSON.parse(JSON.stringify(doc)) as DesignDocument;
+    bad.pages[0]!.objects['frame-1']!.instanceSwap = true;
+    expect(() => parseDocument(JSON.stringify(bad))).toThrow('Invalid instance swap');
+    let screen = apply(doc, addShape(doc, PAGE, { id: 'screen', name: 'Screen', type: 'frame', parentId: null, x: 1250, y: 50, width: 400, height: 300, fills: [] }));
+    screen = apply(screen, reparentShape(screen, PAGE, 'host-instance', 'screen', 0));
+    const exported = exportTsx(screen, PAGE, 'screen');
+    expect(exported.files.some((file) => file.path.includes('IconB'))).toBe(true);
+    expect(exported.code).toContain('<IconB');
+    expect(() => transformSync(exported.code, { loader: 'tsx', jsx: 'automatic' })).not.toThrow();
+    expect(() => switchVariant(doc, PAGE, 'replacement', 'host-component', () => 'cycle')).toThrow(/상위 컴포넌트/);
+    expect(() => switchVariant(doc, PAGE, 'host-instance', 'component-icon-a', () => 'outer-swap')).toThrow(/중첩 교체/);
+    expect(() => reparentShape(doc, PAGE, 'replacement', null, 0)).toThrow(/부모를 바꿀 수 없습니다/);
+    const detached = apply(doc, detachInstance(doc, PAGE, 'host-instance'));
+    expect(node(detached, 'replacement')).toMatchObject({ componentId: 'component-icon-b', shapeRef: 'icon-b' });
+    expect(node(detached, 'replacement/icon-b-child').shapeRef).toBe('icon-b-child');
+    doc = apply(doc, resetOverrides(doc, PAGE, 'host-instance'));
+    expect(node(doc, 'replacement').componentId).toBe('component-icon-a');
+    expect(node(doc, 'replacement').instanceSwap).toBeUndefined();
+    expect(walkPage(page(doc), ['replacement']).some((item) => item.shapeRef === 'host-icon/icon-a-child')).toBe(true);
+  });
 });
 
 describe('tokens', () => {
+  it('switches token modes, round-trips, undoes and exports both CSS themes', () => {
+    let doc = sampleDocument();
+    doc = apply(doc, setToken(doc, { id: 'brand', name: 'Brand', type: 'color', value: '#ffffff', darkValue: '#111111' }));
+    doc = apply(doc, applyToken(doc, PAGE, 'rect-2', 'fill', 'brand'));
+    const light = doc;
+    const tx = normalizeAfterEdit(doc, setTokenMode(doc, 'dark'));
+    doc = applyChanges(doc, tx.redo);
+    expect(node(doc, 'rect-2').fills).toEqual(solid('#111111'));
+    expect(parseDocument(JSON.stringify(doc))).toEqual(doc);
+    const css = exportTsx(doc, PAGE, 'frame-1').css;
+    expect(css).toContain('[data-theme="light"]');
+    expect(css).toContain('[data-theme="dark"]');
+    expect(css).toContain('--brand: #111111;');
+    const vars = tokenVars(doc);
+    expect(withTokens({ backgroundColor: '#111111' }, node(doc, 'rect-2'), vars).backgroundColor).toBe('var(--brand)');
+    expect(withTokens({ backgroundColor: '#111111' }, node(doc, 'rect-1'), vars).backgroundColor).toBe('#111111');
+    expect(applyChanges(doc, tx.undo)).toEqual(light);
+  });
+
+  it('does not mark a theme change as an instance override', () => {
+    let doc = withInstance();
+    doc = apply(doc, setToken(doc, { id: 'theme', name: 'Theme', type: 'color', value: '#ffffff', darkValue: '#111111' }));
+    doc = apply(doc, applyToken(doc, PAGE, 'rect-2', 'fill', 'theme'));
+    const touched = node(doc, 'inst/rect-2').touched;
+    doc = apply(doc, setTokenMode(doc, 'dark'));
+    expect(node(doc, 'inst/rect-2').fills).toEqual(solid('#111111'));
+    expect(node(doc, 'inst/rect-2').touched).toEqual(touched);
+  });
+
+  it('relayouts children when a mode changes a gap token', () => {
+    let doc = sampleDocument();
+    doc = apply(doc, addShape(doc, PAGE, { id: 'row', name: 'Row', type: 'frame', parentId: null, x: 0, y: 0, width: 300, height: 60, fills: [], layout: { type: 'flex', direction: 'row', wrap: false, gap: 10, crossGap: 0, padding: [0, 0, 0, 0], justify: 'start', align: 'start' } }));
+    doc = apply(doc, addShape(doc, PAGE, { id: 'one', name: 'One', type: 'rectangle', parentId: 'row', x: 0, y: 0, width: 20, height: 20, fills: [] }));
+    doc = apply(doc, addShape(doc, PAGE, { id: 'two', name: 'Two', type: 'rectangle', parentId: 'row', x: 0, y: 0, width: 20, height: 20, fills: [] }));
+    doc = apply(doc, setToken(doc, { id: 'space', name: 'Space', type: 'number', value: 10, darkValue: 30 }));
+    doc = apply(doc, applyToken(doc, PAGE, 'row', 'gap', 'space'));
+    expect(node(doc, 'two').x - node(doc, 'one').x).toBe(30);
+    doc = apply(doc, setTokenMode(doc, 'dark'));
+    expect(node(doc, 'two').x - node(doc, 'one').x).toBe(50);
+  });
   it('updates every bound property when the token value changes, including instances', () => {
     const doc = withInstance();
     const tokened = apply(doc, setToken(doc, { id: 'brand', name: 'Brand/Primary', type: 'color', value: '#123456' }));

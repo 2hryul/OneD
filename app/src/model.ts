@@ -142,6 +142,8 @@ export interface DesignNode {
   componentSet?: boolean;
   /** 인스턴스 안의 도형이 대응하는 메인 컴포넌트 도형 id. 인스턴스 루트에도 있다. */
   shapeRef?: string;
+  /** 바깥 인스턴스 안에서 교체한 중첩 인스턴스. shapeRef는 바깥 메인의 원래 자리를 가리킨다. */
+  instanceSwap?: boolean;
   /** 인스턴스에서 사용자가 바꾼 속성 묶음. 여기 든 묶음은 메인이 바뀌어도 덮어쓰지 않는다(Penpot touched). */
   touched?: SyncGroup[];
   /** 메인 컴포넌트 안 도형(과 인스턴스의 대응 도형)이 쓰는 컴포넌트 속성 id. */
@@ -175,6 +177,8 @@ export interface DesignDocument {
   pages: Page[];
   components: Record<string, Component>;
   tokens: Record<string, Token>;
+  /** 토큰 미리보기 모드. 생략하면 기본(라이트) 값이다. */
+  tokenMode?: 'dark';
 }
 
 /** 메인 컴포넌트 등록 정보. variant면 세트 프레임 id와 속성 값(예: { State: 'Hover' })을 가진다. */
@@ -199,7 +203,7 @@ export type ComponentPropType = 'text' | 'boolean';
 export interface PropRefs { text?: string; visible?: string }
 
 export type TokenType = 'color' | 'number';
-export interface Token { id: string; name: string; type: TokenType; value: string | number }
+export interface Token { id: string; name: string; type: TokenType; value: string | number; darkValue?: string | number }
 
 /** 토큰을 연결할 수 있는 속성 자리. fill은 첫 단색 채우기(텍스트면 글자색), stroke는 첫 선 색, gap은 오토 레이아웃 간격이다. */
 export type TokenSlot = 'fill' | 'stroke' | 'radius' | 'fontSize' | 'gap';
@@ -390,7 +394,10 @@ export function parseDocument(raw: string): DesignDocument {
   if (!isRecord(value) || typeof value.name !== 'string') throw new Error('Invalid document');
   if (value.version === 1) return migrateV1(value.name, value.nodes);
   if (value.version === 2 || value.version === 3 || value.version === 4) return { ...validatePages(value.name, value.pages, value.version), components: {}, tokens: {} };
-  if (value.version === 5) return validateRegistries({ ...validatePages(value.name, value.pages, 5), components: value.components as DesignDocument['components'], tokens: value.tokens as DesignDocument['tokens'] });
+  if (value.version === 5) {
+    if (value.tokenMode !== undefined && value.tokenMode !== 'dark') throw new Error('Invalid token mode');
+    return validateRegistries({ ...validatePages(value.name, value.pages, 5), components: value.components as DesignDocument['components'], tokens: value.tokens as DesignDocument['tokens'], ...(value.tokenMode === 'dark' ? { tokenMode: 'dark' as const } : {}) });
+  }
   throw new Error('Unsupported document format');
 }
 
@@ -595,7 +602,7 @@ function isMatrix(value: unknown): value is Matrix {
 
 function isComponentFields(node: Record<string, unknown>): boolean {
   const isString = (value: unknown): boolean => typeof value === 'string';
-  return optional(node.componentId, isString) && optional(node.mainInstance, isBoolean) && optional(node.componentSet, isBoolean) && optional(node.shapeRef, isString) &&
+  return optional(node.componentId, isString) && optional(node.mainInstance, isBoolean) && optional(node.componentSet, isBoolean) && optional(node.shapeRef, isString) && optional(node.instanceSwap, isBoolean) &&
     optional(node.touched, (value) => isArrayOf(value, (group) => SYNC_GROUP_NAMES.includes(group as SyncGroup))) &&
     optional(node.tokens, (value) => isRecord(value) && Object.entries(value).every(([slot, id]) => slot in TOKEN_SLOT_TYPE && typeof id === 'string')) &&
     optional(node.propRefs, (value) => isRecord(value) && Object.entries(value).every(([field, id]) => ['text', 'visible'].includes(field) && isString(id))) &&
@@ -623,10 +630,12 @@ function validateRegistries(doc: DesignDocument): DesignDocument {
   }
   for (const [id, token] of Object.entries(doc.tokens)) {
     if (!isRecord(token) || token.id !== id || typeof token.name !== 'string' || !['color', 'number'].includes(token.type as string) ||
-      (token.type === 'color' ? typeof token.value !== 'string' : !isFiniteNumber(token.value))) throw new Error('Invalid token');
+      (token.type === 'color' ? typeof token.value !== 'string' : !isFiniteNumber(token.value)) ||
+      (token.darkValue !== undefined && (token.type === 'color' ? typeof token.darkValue !== 'string' : !isFiniteNumber(token.darkValue)))) throw new Error('Invalid token');
   }
   for (const { node } of objectsById.values()) {
     if (node.componentId && !doc.components[node.componentId]) throw new Error(`Unknown component - ${node.componentId}`);
+    if (node.instanceSwap && (!node.componentId || !node.shapeRef || node.mainInstance || !node.parentId || !objectsById.get(node.parentId)?.node.shapeRef)) throw new Error('Invalid instance swap');
     for (const tokenId of Object.values(node.tokens ?? {})) if (!doc.tokens[tokenId!]) throw new Error(`Unknown token - ${tokenId}`);
   }
   return doc;

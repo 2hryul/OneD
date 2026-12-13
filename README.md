@@ -12,7 +12,13 @@ npm install
 npm run dev
 ```
 
-`npm run typecheck`, `npm test`, `npm run build`로 검증할 수 있습니다. 같은 검사가 GitHub Actions에서 push·PR마다 돕니다([ci.yml](.github/workflows/ci.yml)). 문서는 브라우저 localStorage에, 이미지는 IndexedDB에 자동 저장하며, JSON 파일 열기·저장, PNG·SVG 내보내기, 선택 요소의 TSX·CSS 파일 묶음(zip) 다운로드를 지원합니다. 협업 서버는 `npm run server`로 띄웁니다.
+`npm run typecheck`, `npm test`, `npm run build`로 검증할 수 있습니다. 같은 검사가 GitHub Actions에서 push·PR마다 돕니다([ci.yml](.github/workflows/ci.yml)). 문서와 이미지는 브라우저에 자동 저장하며, JSON 파일 열기·저장, PNG·SVG 내보내기, 선택 요소의 TSX·CSS 파일 묶음(zip) 다운로드를 지원합니다. 협업 서버는 `npm run server`로 띄웁니다.
+
+문서 자동 저장은 IndexedDB를 우선 사용하고 예전 localStorage 저장본을 이관합니다. 다른 탭에서 먼저 저장하면 덮어쓰지 않고 충돌을 알립니다. 저장 실패나 충돌 시 현재 작업은 **JSON 저장**으로 보관할 수 있습니다. IndexedDB를 사용할 수 없어 localStorage로 대체한 경우에는 안전한 탭 간 저장을 위해 브라우저의 Web Locks 지원이 필요합니다.
+
+에셋 탭에서 라이트·다크 토큰 값을 편집하고 미리 볼 수 있습니다. React 출력의 CSS 변수에는 선택한 모드가 기본값으로 들어가며, `[data-theme="light"]`와 `[data-theme="dark"]`로 전환할 수 있습니다. 상단 **화면 비교**는 크기가 같은 두 캡처의 픽셀 차이를 로컬에서 계산합니다.
+
+협업 파일의 이미지는 서버에 파일별로 저장되며 연결된 참여자가 다시 가져옵니다(이미지당 최대 10 MiB). 이미지 동기화 대기나 오류는 상태 표시줄에 표시합니다. 현재 서버는 **모든 로그인 사용자가 모든 공유 파일에 접근할 수 있는 모델**이므로, 사용자별 접근 제한이 필요한 환경에서는 별도의 권한 기능이 필요합니다.
 
 **Figma 파일 가져오기:** 원본 Figma에서 `파일 → 로컬 복사본 저장`으로 `.fig` 파일을 받은 뒤 앱의 **열기**를 누르고 `.fig`를 선택합니다. 페이지별 프레임 목록에서 고르거나, 프레임의 Figma 링크 또는 `779:23219` 형식의 노드 ID를 입력합니다. 변환은 로컬 브라우저에서 실행됩니다. 계층, 스타일·이미지·그라디언트, Auto Layout·Grid, 마스크, 컴포넌트·variant·override, 컴포넌트 속성, Figma 변수(토큰), 없는 글꼴의 글리프 윤곽을 읽습니다. 인스턴스 교체 속성, 모드별 변수 값, 그라디언트 선 등은 남아 있습니다. 자세한 상태는 [구현 현황](구현현황.md)에 있습니다.
 

@@ -51,9 +51,15 @@ export function boundsOfIds(page: Page, ids: readonly string[]): Rect {
 
 /** 스냅 대상. 보이는 도형 중 옮기는 도형과 그 하위를 뺀 영역. */
 export function snapTargets(page: Page, excluded: ReadonlySet<string>): Rect[] {
-  return walkPage(page)
-    .filter((node) => !excluded.has(node.id) && !isEffectivelyHidden(page, node.id))
-    .map((node) => boundsOf(worldCorners(node)));
+  const result: Rect[] = [];
+  const visit = (id: string): void => {
+    const node = page.objects[id];
+    if (!node || node.hidden) return;
+    if (!excluded.has(id)) result.push(boundsOf(worldCorners(node)));
+    node.children?.forEach(visit);
+  };
+  page.children.forEach(visit);
+  return result;
 }
 
 /** 사각형 선택. 최상위 도형 중 영역이 겹치는 것을 고른다. */
@@ -84,4 +90,14 @@ export function layerRows(page: Page, expanded?: ReadonlySet<string>): Array<{ n
   };
   [...page.children].reverse().forEach((id) => visit(id, 0));
   return rows;
+}
+
+/** 검색 결과와 계층을 이해하는 데 필요한 조상만 순서대로 돌려준다. */
+export function searchLayerRows(page: Page, query: string): Array<{ node: DesignNode; depth: number }> {
+  const term = query.trim().toLocaleLowerCase();
+  const rows = layerRows(page);
+  if (!term) return rows;
+  const matches = rows.filter(({ node }) => node.name.toLocaleLowerCase().includes(term));
+  const visible = new Set(matches.flatMap(({ node }) => [node.id, ...ancestors(page, node.id)]));
+  return rows.filter(({ node }) => visible.has(node.id));
 }

@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { transformSync } from 'esbuild';
+import { build, transformSync } from 'esbuild';
+import ts from 'typescript';
+import { resolve } from 'node:path';
 import { sampleDocument, solid, type DesignDocument, type FlexLayout, type NodeInput } from '../src/model';
 import { addShape, applyChanges, setToken, updateShape, type Transaction } from '../src/changes';
 import { combineAsVariants, createComponent, createInstance } from '../src/components';
@@ -11,6 +13,22 @@ const PAGE = 'page-1';
 const apply = (doc: DesignDocument, tx: Transaction): DesignDocument => applyChanges(doc, tx.redo);
 const add = (doc: DesignDocument, shape: NodeInput): DesignDocument => apply(doc, addShape(doc, PAGE, shape));
 const compiles = (code: string): void => { transformSync(code, { loader: 'tsx', jsx: 'automatic' }); };
+
+/** 파일로 내보낸 모듈들의 import 관계까지 독립 프로젝트처럼 strict 타입 검사한다. */
+function typecheckGenerated(files: Array<{ path: string; data: string }>): string[] {
+  const root = resolve(process.cwd(), 'generated-check');
+  const virtual = new Map(files.map((file) => [resolve(root, file.path), file.data]));
+  const options: ts.CompilerOptions = { strict: true, noEmit: true, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, skipLibCheck: true };
+  const host = ts.createCompilerHost(options);
+  const originalRead = host.readFile.bind(host);
+  const originalExists = host.fileExists.bind(host);
+  const originalDirectoryExists = host.directoryExists?.bind(host);
+  host.readFile = (path) => virtual.get(resolve(path)) ?? originalRead(path);
+  host.fileExists = (path) => virtual.has(resolve(path)) || originalExists(path);
+  host.directoryExists = (path) => [...virtual.keys()].some((file) => file.startsWith(resolve(path) + '\\') || file.startsWith(resolve(path) + '/')) || Boolean(originalDirectoryExists?.(path));
+  const program = ts.createProgram([...virtual.keys()].filter((path) => path.endsWith('.tsx') || path.endsWith('.ts')), options, host);
+  return ts.getPreEmitDiagnostics(program).map((diagnostic) => ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n'));
+}
 // 선언이 같은 규칙은 선택자 목록으로 합쳐지므로, 목록 안 어디에 있어도 찾는다.
 const rule = (css: string, className: string): string => new RegExp(`(?:^|,\\n)\\.${className}(?:,\\n[^{]*)? \\{([^}]*)\\}`, 'm').exec(css)?.[1] ?? '';
 
@@ -30,6 +48,37 @@ function loginForm(): DesignDocument {
 }
 
 describe('CSS file output', () => {
+  it('typechecks the complete generated file set with strict React types', () => {
+    let doc = loginForm();
+    doc = apply(doc, createComponent(doc, PAGE, 'submit', 'cta'));
+    doc = apply(doc, createInstance(doc, PAGE, 'cta', { parentId: 'form', x: 20, y: 300 }, () => 'button-copy').tx);
+    expect(typecheckGenerated(exportTsx(doc, PAGE, 'form').files)).toEqual([]);
+  });
+
+  it('bundles a generated screen and its component files', async () => {
+    let doc = loginForm();
+    doc = apply(doc, createComponent(doc, PAGE, 'submit', 'cta'));
+    doc = apply(doc, createInstance(doc, PAGE, 'cta', { parentId: 'form', x: 20, y: 300 }, () => 'button-copy').tx);
+    const result = exportTsx(doc, PAGE, 'form');
+    const files = new Map(result.files.map((file) => [resolve('/generated', file.path), file.data]));
+    const output = await build({
+      entryPoints: ['generated-entry'], bundle: true, write: false, outdir: resolve(process.cwd(), 'generated-output'), platform: 'browser', jsx: 'automatic', external: ['react', 'react/*'],
+      plugins: [{ name: 'generated-files', setup(builder) {
+        builder.onResolve({ filter: /^generated-entry$/ }, () => ({ path: resolve('/generated', `${result.name}.tsx`), namespace: 'generated' }));
+        builder.onResolve({ filter: /^\./, namespace: 'generated' }, (args) => {
+          const base = resolve(args.resolveDir, args.path);
+          const path = [base, `${base}.tsx`, `${base}.ts`].find((candidate) => files.has(candidate));
+          return path ? { path, namespace: 'generated' } : { errors: [{ text: `Missing generated file: ${args.path}` }] };
+        });
+        builder.onLoad({ filter: /.*/, namespace: 'generated' }, (args) => {
+          const contents = files.get(args.path);
+          return contents === undefined ? { errors: [{ text: `Missing generated file: ${args.path}` }] } : { contents, loader: args.path.endsWith('.css') ? 'css' : args.path.endsWith('.tsx') ? 'tsx' : 'ts', resolveDir: resolve(args.path, '..') };
+        });
+      } }]
+    });
+    expect(output.outputFiles.some((file) => file.path.endsWith('.js'))).toBe(true);
+    expect(output.outputFiles.some((file) => file.path.endsWith('.css'))).toBe(true);
+  });
   it('moves every style into BEM classes in a CSS file the TSX imports', () => {
     const { code, css, cssFile } = exportTsx(sampleDocument(), PAGE, 'frame-1');
     expect(cssFile).toBe('LandingPage.css');

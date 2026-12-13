@@ -14,6 +14,8 @@ export interface DocStore {
   get(key: string): Promise<string | null>;
   set(key: string, value: string): Promise<void>;
   remove(key: string): Promise<void>;
+  /** 원본과 현재 값이 같을 때만 교체한다. IndexedDB에서는 한 트랜잭션으로 실행한다. */
+  compareAndSet?(key: string, expected: string | null, value: string): Promise<boolean>;
 }
 
 /** localStorage(또는 같은 모양의 저장소)를 DocStore로 쓴다. 약 5MB를 넘는 문서는 저장에 실패한다. */
@@ -22,7 +24,17 @@ export function keyValueDocStore(store: KeyValueStore): DocStore {
     kind: 'localstorage',
     get: async (key) => store.getItem(key),
     set: async (key, value) => store.setItem(key, value),
-    remove: async (key) => store.removeItem(key)
+    remove: async (key) => store.removeItem(key),
+    compareAndSet: async (key, expected, value) => {
+      // localStorage 자체는 비교·쓰기를 원자적으로 묶지 못한다. 잠금이 없는 환경은 안전하게 실패시킨다.
+      if (typeof navigator === 'undefined' || !navigator.locks) throw new Error('이 브라우저는 안전한 다중 탭 저장 잠금을 지원하지 않습니다.');
+      return navigator.locks.request(`canvas-studio:${key}`, () => {
+        const current = store.getItem(key);
+        if (current !== expected && current !== value) return false;
+        store.setItem(key, value);
+        return true;
+      });
+    }
   };
 }
 
@@ -56,7 +68,22 @@ export function indexedDbDocStore(): DocStore {
       return typeof value === 'string' ? value : null;
     },
     set: async (key, value) => { await request('readwrite', (store) => store.put(value, key)); },
-    remove: async (key) => { await request('readwrite', (store) => store.delete(key)); }
+    remove: async (key) => { await request('readwrite', (store) => store.delete(key)); },
+    compareAndSet: async (key, expected, value) => {
+      const db = await open();
+      return new Promise<boolean>((resolve, reject) => {
+        const tx = db.transaction(DOC_STORE, 'readwrite');
+        const store = tx.objectStore(DOC_STORE);
+        let matched = false;
+        const read = store.get(key);
+        read.onsuccess = () => {
+          const current = typeof read.result === 'string' ? read.result : null;
+          if (current === expected || current === value) { matched = true; store.put(value, key); }
+        };
+        tx.oncomplete = () => resolve(matched);
+        tx.onabort = () => reject(new Error(`자동 저장소 작업 실패: ${tx.error?.message ?? 'aborted'}`));
+      });
+    }
   };
 }
 
@@ -68,6 +95,16 @@ export interface Startup {
   recovery: string[];
   /** 이번 실행에서 자동 저장에 쓸 저장소. */
   store: DocStore;
+  /** 이전 저장본을 안전하게 읽거나 보관하지 못해 자동 저장을 중단했다. */
+  saveBlocked?: boolean;
+  /** 이전 자동 저장본이 없는 첫 시작. */
+  isNew?: boolean;
+  /** 읽은 원문. 다른 탭의 저장과 비교할 기준이다. */
+  baseRaw?: string | null;
+}
+
+function startupWithStore(loaded: Omit<Startup, 'store'>, store: DocStore): Startup {
+  return { ...loaded, store: loaded.saveBlocked ? unavailableStore() : store };
 }
 
 /**
@@ -87,9 +124,9 @@ export async function openStartup(primary: DocStore, legacy: KeyValueStore | nul
     const why = `브라우저 저장소(IndexedDB)를 쓸 수 없어 ${fallback ? '작은 저장소(약 5MB)에 자동 저장합니다' : '자동 저장하지 않습니다'} (${reason(error)}). 큰 문서는 JSON 저장으로 보관하세요.`;
     if (!fallback) return { document: sampleDocument(), notice: why, recovery: [], store: unavailableStore() };
     const loaded = await loadStoredDocument(fallback);
-    return { ...loaded, notice: loaded.notice ?? why, store: fallback };
+    return startupWithStore({ ...loaded, notice: loaded.notice ? `${why} ${loaded.notice}` : why }, fallback);
   }
-  return { ...(await loadStoredDocument(primary)), store: primary };
+  return startupWithStore(await loadStoredDocument(primary), primary);
 }
 
 /**
@@ -107,7 +144,10 @@ async function migrateLegacy(legacy: KeyValueStore, target: DocStore): Promise<v
   if (raw === null && recoveryRaw === null) return;
   const rescue = parseRecoveries(recoveryRaw);
   if (raw !== null) {
-    if (current === null) await target.set(STORAGE_KEY, raw);
+    if (current === null && target.compareAndSet) {
+      if (!(await target.compareAndSet(STORAGE_KEY, null, raw))) rescue.push(raw);
+    }
+    else if (current === null) await target.set(STORAGE_KEY, raw);
     else if (current !== raw) rescue.push(raw);
   }
   if (rescue.length) await addRecoveries(target, rescue);
@@ -136,10 +176,16 @@ export function parseRecoveries(raw: string | null): string[] {
 
 /** 복구본 목록에 원문들을 더한다(이미 있는 것은 건너뛴다). 쓰지 못하면 던진다. */
 async function addRecoveries(store: DocStore, items: readonly string[]): Promise<void> {
-  const list = parseRecoveries(await store.get(RECOVERY_KEY));
-  const added = items.filter((item, index) => !list.includes(item) && items.indexOf(item) === index);
-  if (!added.length) return;
-  await store.set(RECOVERY_KEY, JSON.stringify([...list, ...added]));
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const previous = await store.get(RECOVERY_KEY);
+    const list = parseRecoveries(previous);
+    const added = items.filter((item, index) => !list.includes(item) && items.indexOf(item) === index);
+    if (!added.length) return;
+    const value = JSON.stringify([...list, ...added]);
+    if (!store.compareAndSet) { await store.set(RECOVERY_KEY, value); return; }
+    if (await store.compareAndSet(RECOVERY_KEY, previous, value)) return;
+  }
+  throw new Error('복구본을 동시에 수정해 저장하지 못했습니다');
 }
 
 /**
@@ -150,14 +196,15 @@ async function addRecoveries(store: DocStore, items: readonly string[]): Promise
 export async function loadStoredDocument(store: DocStore): Promise<Omit<Startup, 'store'>> {
   let raw: string | null;
   try { raw = await store.get(STORAGE_KEY); }
-  catch (error) { return { document: sampleDocument(), notice: `[loadStoredDocument] 자동 저장소 읽기 실패 - ${reason(error)}`, recovery: await readRecovery(store) }; }
-  if (!raw) return { document: sampleDocument(), recovery: await readRecovery(store) };
-  try { return { document: parseDocument(raw), recovery: await readRecovery(store) }; }
+  catch (error) { return { document: sampleDocument(), notice: `자동 저장본을 읽지 못해 자동 저장을 중단했습니다 (${reason(error)}). 현재 작업은 JSON으로 저장하세요.`, recovery: await readRecovery(store), saveBlocked: true }; }
+  if (raw === null) return { document: sampleDocument(), recovery: await readRecovery(store), isNew: true, baseRaw: null };
+  try { return { document: parseDocument(raw), recovery: await readRecovery(store), baseRaw: raw }; }
   catch (error) {
     let kept: boolean;
     try { await addRecoveries(store, [raw]); kept = true; } catch { kept = false; }
-    const where = kept ? '이전 작업은 복구본으로 보관했습니다.' : '복구본도 저장하지 못했습니다.';
-    return { document: sampleDocument(), notice: `자동 저장본을 열지 못해 샘플로 시작했습니다 (${reason(error)}). ${where}`, recovery: await readRecovery(store) };
+    const where = kept ? '이전 작업은 복구본으로 보관했습니다.' : '복구본도 저장하지 못했습니다. 원본 보호를 위해 자동 저장을 중단했습니다. 현재 작업은 JSON으로 저장하세요.';
+    const recovery = await readRecovery(store);
+    return { document: sampleDocument(), notice: `자동 저장본을 열지 못해 샘플로 시작했습니다 (${reason(error)}). ${where}`, recovery: kept || recovery.includes(raw) ? recovery : [...recovery, raw], saveBlocked: !kept, baseRaw: raw };
   }
 }
 
@@ -168,14 +215,21 @@ export async function loadStoredDocument(store: DocStore): Promise<Omit<Startup,
  * Returns:
  *   저장하면 true, 용량 초과 등으로 실패하면 false, 더 새 요청에 밀려 건너뛰었으면 null로 끝나는 함수.
  */
-export function autosaver(store: DocStore): (document: DesignDocument) => Promise<boolean | null> {
+export function autosaver(store: DocStore, baseRaw?: string | null): (document: DesignDocument) => Promise<boolean | 'conflict' | null> {
   let latest = 0;
   let tail: Promise<unknown> = Promise.resolve();
   return (document) => {
     const ticket = ++latest;
     const result = tail.then(async () => {
       if (ticket !== latest) return null;
-      try { await store.set(STORAGE_KEY, JSON.stringify(document)); return true; }
+      try {
+        const value = JSON.stringify(document);
+        if (baseRaw !== undefined && store.compareAndSet) {
+          if (!(await store.compareAndSet(STORAGE_KEY, baseRaw, value))) return 'conflict' as const;
+          baseRaw = value;
+        } else await store.set(STORAGE_KEY, value);
+        return true;
+      }
       catch { return false; }
     });
     tail = result;

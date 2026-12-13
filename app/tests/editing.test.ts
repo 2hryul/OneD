@@ -5,7 +5,8 @@ import {
   resizeShape, rotateShape, topLevelIds, ungroupShape, type Transaction
 } from '../src/changes';
 import { containsPoint, resizeBox, rotationDegrees, worldCorners } from '../src/geometry';
-import { snapMove } from '../src/snapping';
+import { snapMove, snapResize } from '../src/snapping';
+import { snapTargets } from '../src/selection';
 
 const PAGE = 'page-1';
 const page = (doc: DesignDocument) => doc.pages[0]!;
@@ -132,5 +133,22 @@ describe('geometry', () => {
     expect(result.dx).toBe(93);
     expect(result.guides).toEqual([{ axis: 'x', at: 103, from: 0, to: 70 }]);
     expect(snapMove({ x: 0, y: 0, width: 10, height: 10 }, [{ x: 200, y: 200, width: 5, height: 5 }], 95, 0, 4).dx).toBe(95);
+  });
+
+  it('snaps only the dragged resize edge and keeps the opposite edge fixed', () => {
+    const target = [{ x: 102, y: 50, width: 20, height: 20 }];
+    const east = snapResize({ x: 0, y: 0, width: 100, height: 20 }, 'e', target, 4);
+    expect(east.box).toEqual({ x: 0, y: 0, width: 102, height: 20 });
+    expect(east.guides[0]).toMatchObject({ axis: 'x', at: 102 });
+    const west = snapResize({ x: 100, y: 0, width: 30, height: 20 }, 'w', target, 4);
+    expect(west.box).toEqual({ x: 102, y: 0, width: 28, height: 20 });
+    expect(snapResize({ x: 100, y: 0, width: 1, height: 20 }, 'w', target, 4).box.width).toBe(1);
+  });
+
+  it('skips hidden subtrees while excluding only the requested snap targets', () => {
+    const current = page(sampleDocument());
+    expect(snapTargets(current, new Set(['frame-1']))).toHaveLength(5);
+    const hidden = { ...current, objects: { ...current.objects, 'frame-1': { ...current.objects['frame-1']!, hidden: true } } };
+    expect(snapTargets(hidden, new Set())).toEqual([]);
   });
 });

@@ -3,7 +3,7 @@ import { parseDocument, sampleDocument, solid, type DesignDocument, type Interac
 import { addShape, applyChanges, groupShapes, updateShape, type Transaction } from '../src/changes';
 import { createComponent, createInstance } from '../src/components';
 import { normalizeAfterEdit } from '../src/normalize';
-import { ancestorIds, clickInteraction, fixedChildren, overlayPlacement, runAction, safeUrl, screensOf, startScreen, type ViewerState } from '../src/prototype';
+import { ancestorIds, clickInteraction, fixedChildren, overlayPlacement, prototypeIssues, runAction, safeUrl, screensOf, startScreen, type ViewerState } from '../src/prototype';
 import { actionOfType } from '../src/prototypePanels';
 
 const PAGE = 'page-1';
@@ -46,6 +46,16 @@ describe('prototype model', () => {
 });
 
 describe('viewer logic', () => {
+  it('reports missing destinations, invalid URLs and delays on non-screen layers', () => {
+    const base = screens();
+    const doc = applyChanges(base, updateShape(base, PAGE, 'rect-2', { interactions: [
+      { trigger: 'click', action: { type: 'navigate', destination: 'gone' } },
+      { trigger: 'after-delay', delay: 100, action: { type: 'open-url', url: 'javascript:bad' } },
+      { trigger: 'click', action: { type: 'navigate', destination: 'detail' } }
+    ] }).redo);
+    expect(prototypeIssues(page(doc)).map((issue) => issue.interactionIndex)).toEqual([0, 1, 1]);
+    expect(prototypeIssues(page(doc)).every((issue) => issue.nodeId === 'rect-2')).toBe(true);
+  });
   it('orders screens for reading and starts at the selected screen', () => {
     const doc = screens();
     expect(screensOf(page(doc)).map((node) => node.id)).toEqual(['frame-1', 'detail', 'menu']);

@@ -111,6 +111,28 @@ export function safeUrl(value: string): string | null {
   } catch { return null; }
 }
 
+export interface PrototypeIssue { nodeId: string; interactionIndex: number; message: string }
+
+/** 미리보기에서 실행되지 않는 연결을 편집 전에 찾는다. */
+export function prototypeIssues(page: Page): PrototypeIssue[] {
+  const issues: PrototypeIssue[] = [];
+  const screens = new Set(screensOf(page).map((node) => node.id));
+  for (const node of Object.values(page.objects)) {
+    for (const [interactionIndex, interaction] of (node.interactions ?? []).entries()) {
+      const add = (message: string): void => { issues.push({ nodeId: node.id, interactionIndex, message }); };
+      const action = interaction.action;
+      if (interaction.trigger === 'after-delay' && !(node.type === 'frame' && node.parentId === null)) add('지연 트리거는 최상위 화면에서만 실행됩니다.');
+      if (action.type === 'navigate' || action.type === 'open-overlay' || action.type === 'toggle-overlay') {
+        if (!screens.has(action.destination)) add('목적지가 없거나 숨겨진 화면입니다. 보이는 최상위 화면을 선택하세요.');
+        else if (action.destination === screenOf(page, node.id)) add('현재 화면은 목적지로 사용할 수 없습니다.');
+      }
+      if (action.type === 'close-overlay' && action.destination && !screens.has(action.destination)) add('닫을 오버레이 화면을 찾을 수 없습니다.');
+      if (action.type === 'open-url' && !safeUrl(action.url)) add('URL은 http 또는 https 주소여야 합니다.');
+    }
+  }
+  return issues;
+}
+
 /** 화면 바로 아래에서 스크롤해도 제자리에 남는 자식 id. */
 export function fixedChildren(page: Page, screenId: string): Set<string> {
   return new Set((page.objects[screenId]?.children ?? []).filter((id) => page.objects[id]?.fixedScroll && !page.objects[id]?.hidden));

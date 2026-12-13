@@ -1,6 +1,6 @@
 import { OVERLAY_POSITIONS, TRIGGERS, type DesignNode, type Interaction, type InteractionAction, type InteractionTrigger, type OverlayPosition, type Page } from './model';
 import { boundsOf, worldCorners } from './geometry';
-import { describeAction, screenOf, screensOf } from './prototype';
+import { describeAction, prototypeIssues, screenOf, screensOf } from './prototype';
 
 const TRIGGER_LABELS: Record<InteractionTrigger, string> = { click: '클릭', 'mouse-enter': '마우스 들어옴', 'mouse-leave': '마우스 나감', 'after-delay': '지연 후' };
 const ACTION_LABELS: Record<InteractionAction['type'], string> = { navigate: '화면 이동', 'open-overlay': '오버레이 열기', 'toggle-overlay': '오버레이 토글', 'close-overlay': '오버레이 닫기', back: '뒤로', 'open-url': 'URL 열기' };
@@ -28,6 +28,7 @@ interface PrototypePanelProps { page: Page; node: DesignNode; onChange: (interac
 /** 오른쪽 패널의 프로토타입 탭. 선택한 요소의 상호작용 목록을 고치고, 화면 바로 아래 자식이면 스크롤 고정을 켠다. */
 export function PrototypePanel({ page, node, onChange, onFixedScroll, onPresent }: PrototypePanelProps): JSX.Element {
   const interactions = node.interactions ?? [];
+  const issues = prototypeIssues(page).filter((issue) => issue.nodeId === node.id);
   const ownScreen = screenOf(page, node.id);
   const targets = screensOf(page).filter((screen) => screen.id !== ownScreen);
   const parent = node.parentId ? page.objects[node.parentId] : undefined;
@@ -38,6 +39,7 @@ export function PrototypePanel({ page, node, onChange, onFixedScroll, onPresent 
     <div className="properties prototype-panel">
       <div className="section-title">상호작용 <button className="section-add" title="상호작용 추가" onClick={add}>+</button></div>
       {interactions.length === 0 ? <p className="hint">+를 눌러 클릭·마우스·지연 트리거를 추가합니다.</p> : null}
+      {issues.length ? <div role="status" className="prototype-warnings"><strong>연결 확인 필요</strong><ul>{issues.map((issue, index) => <li key={index}>{issue.interactionIndex + 1}번: {issue.message}</li>)}</ul></div> : null}
       {interactions.map((interaction, index) => (
         <InteractionRow key={index} page={page} interaction={interaction} targets={targets} isScreen={node.parentId === null && node.type === 'frame'}
           onChange={(next) => replace(index, next)} onRemove={() => onChange(interactions.filter((_, at) => at !== index))} />

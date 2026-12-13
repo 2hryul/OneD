@@ -1,7 +1,7 @@
-import { memo, useMemo, useState, type DragEvent, type ReactNode } from 'react';
+import { memo, useEffect, useMemo, useState, type DragEvent, type ReactNode } from 'react';
 import { isContainer, LAYER_ROLES, type DesignNode, type LayerRole, type NodeType, type Page } from './model';
 import { rotationDegrees } from './geometry';
-import { layerRows } from './selection';
+import { layerRows, searchLayerRows } from './selection';
 import { parseNumberInput } from './numberInput';
 import { EffectsSection, FillsSection, StrokesSection, TextSection } from './stylePanels';
 import { AutoLayoutSection, ConstraintsSection, SizingSection } from './layoutPanels';
@@ -33,6 +33,18 @@ export function NumberField({ value, min, onCommit }: { value: number; min?: num
     const next = parseNumberInput(event.target.value, Number.NaN, min);
     if (!Number.isNaN(next)) onCommit(next);
   }} />;
+}
+
+/** 다중 선택의 서로 다른 크기는 빈 칸으로 표시하고, 유효한 숫자만 한 번에 적용한다. */
+export function MultiSizeFields({ nodes, onCommit }: { nodes: readonly DesignNode[]; onCommit: (axis: 'width' | 'height', value: number) => void }): JSX.Element {
+  return <div className="fields-grid">{(['width', 'height'] as const).map((axis) => <MultiSizeField key={axis} axis={axis} values={nodes.map((node) => node[axis])} onCommit={(value) => onCommit(axis, value)} />)}</div>;
+}
+
+function MultiSizeField({ axis, values, onCommit }: { axis: 'width' | 'height'; values: readonly number[]; onCommit: (value: number) => void }): JSX.Element {
+  const [draft, setDraft] = useState<string | null>(null);
+  const uniform = values.length && values.every((value) => value === values[0]) ? String(values[0]) : '';
+  const invalid = draft !== null && draft.trim() !== '' && (!Number.isFinite(Number(draft)) || Number(draft) < 1);
+  return <label className="field"><span>{axis === 'width' ? '너비' : '높이'} (px)</span><input type="text" inputMode="decimal" aria-invalid={invalid} placeholder="혼합" value={draft ?? uniform} onChange={(event) => setDraft(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); if (event.key === 'Escape') { event.currentTarget.value = ''; event.currentTarget.blur(); } }} onBlur={(event) => { const value = event.currentTarget.value.trim(); if (draft !== null && value && Number.isFinite(Number(value)) && Number(value) >= 1) onCommit(Number(value)); setDraft(null); }} />{invalid ? <small role="alert">1 이상의 숫자를 입력하세요.</small> : null}</label>;
 }
 
 interface PagesPanelProps {
@@ -93,22 +105,38 @@ function sameIds(a: readonly string[], b: readonly string[]): boolean {
  * 문서·선택·콜백이 그대로면 다시 그리지 않는다(화면 이동 때 수천 행을 다시 만들지 않기 위해).
  */
 export const LayersPanel = memo(function LayersPanel({ page, selectedIds, onSelect, onToggle, onDrop, onRename }: LayersPanelProps): JSX.Element {
+  const [query, setQuery] = useState('');
   const [renaming, setRenaming] = useState<string | null>(null);
   const [dragging, setDragging] = useState<string | null>(null);
   const [hint, setHint] = useState<{ id: string; position: DropPosition } | null>(null);
   const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
   const [closed, setClosed] = useState<ReadonlySet<string>>(new Set());
+  const selectionKey = JSON.stringify(selectedIds);
+  useEffect(() => {
+    const ancestors = ancestorsOf(page, selectedIds);
+    setClosed((current) => {
+      if (![...ancestors].some((id) => current.has(id))) return current;
+      return new Set([...current].filter((id) => !ancestors.has(id)));
+    });
+  // 다른 요소를 선택할 때만 조상을 다시 펼친다. 사용자가 현재 선택의 조상을 직접 접는 것은 허용한다.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page.id, selectionKey]);
   const expanded = useMemo(() => new Set([...ancestorsOf(page, selectedIds), ...opened].filter((id) => !closed.has(id))), [page, selectedIds, opened, closed]);
-  const rows = useMemo(() => layerRows(page, expanded), [page, expanded]);
+  const rows = useMemo(() => {
+    const term = query.trim().toLocaleLowerCase();
+    if (!term) return layerRows(page, expanded);
+    return searchLayerRows(page, term);
+  }, [page, expanded, query]);
   const toggleOpen = (id: string): void => {
     const open = !expanded.has(id);
     setOpened((current) => { const next = new Set(current); if (open) next.add(id); else next.delete(id); return next; });
     setClosed((current) => { const next = new Set(current); if (open) next.delete(id); else next.add(id); return next; });
   };
   const reset = (): void => { setDragging(null); setHint(null); };
-  if (rows.length === 0) return <div className="layer-list"><p className="empty">도구로 새 요소를 만들어 보세요.</p></div>;
   return (
     <div className="layer-list">
+      <div className="layer-search"><input type="search" aria-label="레이어 검색" placeholder="레이어 검색" value={query} onChange={(event) => setQuery(event.target.value)} /></div>
+      {rows.length === 0 ? <p className="empty">{query.trim() ? '일치하는 레이어가 없습니다.' : '도구로 새 요소를 만들어 보세요.'}</p> : null}
       {rows.map(({ node, depth }) => (
         <div
           key={node.id}
@@ -122,7 +150,7 @@ export const LayersPanel = memo(function LayersPanel({ page, selectedIds, onSele
           onDrop={(event) => { event.preventDefault(); if (dragging && hint) onDrop(dragging, node.id, hint.position); reset(); }}
           onDragEnd={reset}
         >
-          {node.children?.length ? <button className="layer-caret" aria-label={expanded.has(node.id) ? '접기' : '펼치기'} onClick={(event) => { event.stopPropagation(); toggleOpen(node.id); }}>{expanded.has(node.id) ? '▾' : '▸'}</button> : <span className="layer-caret" />}
+          {node.children?.length ? <button className="layer-caret" disabled={Boolean(query.trim())} aria-label={query.trim() || expanded.has(node.id) ? '접기' : '펼치기'} onClick={(event) => { event.stopPropagation(); toggleOpen(node.id); }}>{query.trim() || expanded.has(node.id) ? '▾' : '▸'}</button> : <span className="layer-caret" />}
           <span className="layer-icon">{nodeIcon(node)}</span>
           {renaming === node.id
             ? <input className="layer-rename" autoFocus defaultValue={node.name} aria-label="레이어 이름" onClick={(event) => event.stopPropagation()} onFocus={(event) => event.currentTarget.select()}

@@ -10,6 +10,9 @@ import { createLogger, maskName, pruneLogs } from '../server/log';
 import { sampleDocument, solid } from '../src/model';
 import { addShape, updateShape } from '../src/changes';
 import type { ServerMessage } from '../src/collabTypes';
+import { syncSharedAssetPass } from '../src/sharedAssetSync';
+import type { AssetRecord } from '../src/assets';
+import { SharedAssets } from '../server/assets';
 
 const ORIGIN = 'http://127.0.0.1:5173';
 let root = '';
@@ -65,6 +68,35 @@ describe('collaboration server', () => {
     expect((await api('/api/files', undefined, undefined, 'https://evil.example')).status).toBe(403);
     const users = readFileSync(join(root, 'data', 'users.json'), 'utf8');
     expect(users).not.toContain('correct horse');
+  });
+
+  it('shares validated image assets between authenticated users and isolates files', async () => {
+    const alice = (await api('/api/login', { name: 'alice', password: 'correct horse' })).json.token as string;
+    const bob = (await api('/api/register', { name: 'asset-bob', password: 'bob password' })).json.token as string;
+    const one = (await api('/api/files', { name: 'Asset one', doc: sampleDocument() }, alice)).json.file as { id: string };
+    const two = (await api('/api/files', { name: 'Asset two', doc: sampleDocument() }, alice)).json.file as { id: string };
+    const asset = { id: 'image-id', mime: 'image/png', base64: Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString('base64') };
+    expect((await api('/api/assets/put', { fileId: one.id, asset }, alice)).status).toBe(200);
+    expect((await api('/api/assets/get', { fileId: one.id, ids: [asset.id] }, bob)).json.assets).toEqual([asset]);
+    expect(new SharedAssets(join(root, 'data')).get(one.id, [asset.id])).toEqual([asset]);
+    expect((await api('/api/assets/get', { fileId: two.id, ids: [asset.id] }, bob)).json.assets).toEqual([]);
+    expect((await api('/api/assets/get', { fileId: one.id, ids: [asset.id] })).status).toBe(401);
+    expect((await api('/api/assets/put', { fileId: one.id, asset: { ...asset, mime: 'image/jpeg' } }, alice)).status).toBe(400);
+    expect((await api('/api/assets/put', { fileId: one.id, asset: { ...asset, base64: 'bad!' } }, alice)).status).toBe(400);
+    expect((await api('/api/assets/put', { fileId: one.id, asset: { ...asset, base64: Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0]).toString('base64') } }, alice)).status).toBe(400);
+    expect((await api('/api/assets/get', { fileId: '../../invalid', ids: [asset.id] }, bob)).status).toBe(404);
+    const sender = new Map<string, AssetRecord>([['second', { id: 'second', mime: asset.mime, bytes: new Uint8Array(Buffer.from(asset.base64, 'base64')) }]]);
+    const receiver = new Map<string, AssetRecord>();
+    const session = (local: Map<string, AssetRecord>, token: string) => ({
+      ids: ['second'], uploaded: new Set<string>(), cancelled: () => false,
+      readLocal: async (ids: readonly string[]) => ids.flatMap((id) => local.has(id) ? [local.get(id)!] : []),
+      upload: async (record: AssetRecord) => { const response = await api('/api/assets/put', { fileId: one.id, asset: { id: record.id, mime: record.mime, base64: Buffer.from(record.bytes).toString('base64') } }, token); if (response.status !== 200) throw new Error('upload failed'); },
+      download: async (ids: string[]) => { const response = await api('/api/assets/get', { fileId: one.id, ids }, token); return (response.json.assets as Array<{ id: string; mime: string; base64: string }>).map((item) => ({ id: item.id, mime: item.mime, bytes: new Uint8Array(Buffer.from(item.base64, 'base64')) })); },
+      saveLocal: async (records: AssetRecord[]) => { records.forEach((record) => local.set(record.id, record)); return true; }
+    });
+    await syncSharedAssetPass(session(sender, alice));
+    await syncSharedAssetPass(session(receiver, bob));
+    expect(receiver.get('second')).toEqual(sender.get('second'));
   });
 
   it('orders changes from two users, rejects a conflicting one, and shares comments and versions', async () => {
