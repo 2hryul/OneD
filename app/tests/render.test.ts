@@ -2,13 +2,22 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { parseDocument, sampleDocument, solid, type DesignDocument } from '../src/model';
 import { addShape, applyChanges, groupShapes, updateShape } from '../src/changes';
 import { frameTitleAt, hitTest } from '../src/hitTest';
-import { layerRows } from '../src/selection';
+import { layerRows, searchLayerRows } from '../src/selection';
 import { makeLargeDocument, NODES_PER_CARD } from '../src/largeDoc';
 import { FrameCache, drawPage, layoutText, renderNodes, type View } from '../src/canvasRenderer';
 import type { DesignNode, Page } from '../src/model';
 
 const PAGE = 'page-1';
 const page = (doc: DesignDocument) => doc.pages[0]!;
+
+describe('layer search', () => {
+  it('finds nested layers case-insensitively and retains their ancestors', () => {
+    const current = page(sampleDocument());
+    expect(searchLayerRows(current, '  HEADING  ').map(({ node }) => node.name)).toEqual(['Landing page', 'Heading']);
+    expect(searchLayerRows(current, 'not present')).toEqual([]);
+    expect(searchLayerRows(current, '')).toHaveLength(layerRows(current).length);
+  });
+});
 
 /** 노드 환경에는 Canvas가 없어, 호출만 받아 주는 가짜 2D 컨텍스트로 그리기 흐름(건너뛰기·그림 재사용)을 확인한다. */
 function fakeContext(calls: string[] = []): CanvasRenderingContext2D {

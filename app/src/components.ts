@@ -1,7 +1,7 @@
 import { SYNC_GROUPS, TOKEN_SLOT_TYPE, parseVariantName, variantName, walkPage, type DesignDocument, type DesignNode, type Matrix, type NodeInput, type Page, type SyncGroup, type Token, type TokenSlot } from './model.ts';
-import { applyPoint, boundsOf, center, cleanMatrix, invert, linearPart, multiply, roundRect, worldCorners, worldMatrix, type Rect } from './geometry.ts';
+import { applyPoint, boundsOf, center, cleanMatrix, invert, linearPart, multiply, rotationDegrees, roundRect, worldCorners, worldMatrix, type Rect } from './geometry.ts';
 import {
-  addShape, applyChanges, composeTransactions, deleteShape, EMPTY_TRANSACTION, reparentShape, resizeShape, setComponent, updateShape, childrenOf,
+  addShape, applyChanges, composeTransactions, deleteShape, EMPTY_TRANSACTION, reparentShape, resizeShape, rotateShape, setComponent, updateShape, childrenOf,
   type Transaction
 } from './changes.ts';
 import { applyAllInstanceProps } from './componentProps.ts';
@@ -45,7 +45,7 @@ export function mainRootOf(page: Page, id: string): DesignNode | null {
 /** 다른 인스턴스 안에 들어 있지 않은 인스턴스 루트. 안쪽 인스턴스는 바깥 인스턴스를 통해 동기화된다. */
 function topLevelInstances(doc: DesignDocument, componentId: string): Array<{ page: Page; node: DesignNode }> {
   return doc.pages.flatMap((page) => Object.values(page.objects)
-    .filter((node) => node.componentId === componentId && !node.mainInstance && !(node.parentId && page.objects[node.parentId]?.shapeRef))
+    .filter((node) => node.componentId === componentId && !node.mainInstance && (node.instanceSwap || !(node.parentId && page.objects[node.parentId]?.shapeRef)))
     .map((node) => ({ page, node })));
 }
 
@@ -125,8 +125,11 @@ export function detachInstance(doc: DesignDocument, pageId: string, rootId: stri
   const nodes = walkPage(page, [rootId]);
   const nestedRoots = new Set(nodes.filter((node) => node.id !== rootId && node.componentId).map((node) => node.id));
   const insideNested = (node: DesignNode): boolean => { for (let p: string | null = node.id; p && p !== rootId; p = page.objects[p]?.parentId ?? null) if (nestedRoots.has(p)) return true; return false; };
+  const swappedAncestor = (node: DesignNode): DesignNode | undefined => { for (let p: DesignNode | undefined = node; p && p.id !== rootId; p = p.parentId ? page.objects[p.parentId] : undefined) if (p.instanceSwap) return p; return undefined; };
   return composeTransactions(doc, nodes.map((node) => (current: DesignDocument) => {
     if (insideNested(node)) {
+      const swapped = swappedAncestor(node);
+      if (swapped) return updateShape(current, pageId, node.id, { shapeRef: node.id === swapped.id ? current.components[swapped.componentId!]?.mainId : node.shapeRef, instanceSwap: undefined, touched: undefined });
       const viaOuter = node.shapeRef ? findNode(current, node.shapeRef)?.node.shapeRef : undefined;
       return updateShape(current, pageId, node.id, { shapeRef: viaOuter, touched: undefined });
     }
@@ -139,7 +142,10 @@ export function resetOverrides(doc: DesignDocument, pageId: string, rootId: stri
   const found = findNode(doc, rootId);
   if (!found) return EMPTY_TRANSACTION;
   return composeTransactions(doc, [
-    ...walkPage(found.page, [rootId]).map((node) => (current: DesignDocument) => updateShape(current, pageId, node.id, { touched: undefined })),
+    ...walkPage(found.page, [rootId]).map((node) => (current: DesignDocument) => {
+      const source = node.id !== rootId && node.instanceSwap && node.shapeRef ? findNode(current, node.shapeRef)?.node : undefined;
+      return updateShape(current, pageId, node.id, { touched: undefined, ...(source?.componentId ? { instanceSwap: undefined, componentId: source.componentId } : {}) });
+    }),
     (current) => syncInstance(current, pageId, rootId, 'reset')
   ]);
 }
@@ -276,7 +282,15 @@ function pairOf(doc: DesignDocument, pageId: string, rootId: string, mainId: str
   const root = page?.objects[rootId];
   const main = findNode(doc, mainId);
   if (!page || !root || !main) return null;
-  return { page, root, mainPage: main.page, mainRoot: main.node, nodes: walkPage(page, [rootId]), mainNodes: walkPage(main.page, [mainId]) };
+  const swaps = walkPage(page, [rootId]).filter((node) => node.id !== rootId && node.instanceSwap && node.shapeRef);
+  const stopInstances = new Set(swaps.map((node) => node.id));
+  const stopMains = new Set(swaps.map((node) => node.shapeRef!));
+  const walk = (p: Page, id: string, stops: Set<string>): DesignNode[] => {
+    const result: DesignNode[] = [];
+    const visit = (key: string): void => { const node = p.objects[key]; if (!node) return; result.push(node); if (!stops.has(key)) node.children?.forEach(visit); };
+    visit(id); return result;
+  };
+  return { page, root, mainPage: main.page, mainRoot: main.node, nodes: walk(page, rootId, stopInstances), mainNodes: walk(main.page, mainId, stopMains) };
 }
 
 function removeExtraShapes(doc: DesignDocument, pageId: string, rootId: string, mainId: string): Transaction {
@@ -313,6 +327,7 @@ function copyUntouchedAttrs(doc: DesignDocument, pageId: string, rootId: string,
   const pair = pairOf(doc, pageId, rootId, mainId);
   if (!pair) return EMPTY_TRANSACTION;
   const steps: Step[] = pair.nodes.map((node) => (current: DesignDocument) => {
+    if (node.id !== rootId && node.instanceSwap) return EMPTY_TRANSACTION;
     const source = node.id === rootId ? pair.mainRoot : node.shapeRef ? pair.mainPage.objects[node.shapeRef] : undefined;
     if (!source) return EMPTY_TRANSACTION;
     const patch: Record<string, unknown> = {};
@@ -367,6 +382,14 @@ function moveByDelta(doc: DesignDocument, pageId: string, id: string, rootId: st
   const width = Math.max(0.01, node.width + to.width - from.width);
   const height = Math.max(0.01, node.height + to.height - from.height);
   const rotated = to.linear.some((value, index) => !same(value, from.linear[index]));
+  if (node.instanceSwap) {
+    const box = roundRect({ x: placed.x - width / 2, y: placed.y - height / 2, width, height });
+    const target = cleanMatrix(multiply(linearPart(root.transform), to.linear));
+    return composeTransactions(doc, [
+      (current) => resizeShape(current, pageId, id, box),
+      ...(rotated ? [(current: DesignDocument) => rotateShape(current, pageId, id, rotationDegrees(target) - rotationDegrees(node.transform))] : [])
+    ]);
+  }
   return updateShape(doc, pageId, id, { ...roundRect({ x: placed.x - width / 2, y: placed.y - height / 2, width, height }), ...(rotated ? { transform: cleanMatrix(multiply(linearPart(root.transform), to.linear)) } : {}) });
 }
 
@@ -429,14 +452,35 @@ export function switchVariant(doc: DesignDocument, pageId: string, rootId: strin
   const page = doc.pages.find((item) => item.id === pageId);
   const root = page?.objects[rootId];
   if (!page || !root?.componentId) throw new Error('[switchVariant] 인스턴스 없음');
+  if (root.mainInstance) throw new Error('메인 컴포넌트는 교체할 수 없습니다.');
+  if (root.componentId === targetComponentId) return { tx: EMPTY_TRANSACTION, rootId };
+  if (walkPage(page, [rootId]).some((node) => node.id !== rootId && node.instanceSwap)) throw new Error('중첩 교체가 있는 인스턴스는 먼저 override를 초기화한 뒤 교체하세요.');
+  const ancestors = new Set<string>();
+  for (let id = root.parentId; id; id = page.objects[id]?.parentId ?? null) { const componentId = page.objects[id]?.componentId; if (componentId) ancestors.add(componentId); }
+  const dependsOnAncestor = (id: string, visited = new Set<string>()): boolean => {
+    if (ancestors.has(id)) return true;
+    if (visited.has(id)) return false;
+    visited.add(id);
+    const component = doc.components[id]; const main = component ? findNode(doc, component.mainId) : null;
+    return Boolean(main && walkPage(main.page, [main.node.id]).some((node) => node.id !== main.node.id && node.componentId && dependsOnAncestor(node.componentId, visited)));
+  };
+  if (dependsOnAncestor(targetComponentId)) throw new Error('상위 컴포넌트를 그 안에 넣을 수 없습니다.');
   const index = childrenOf(page, root.parentId).indexOf(rootId);
   const created = createInstance(doc, pageId, targetComponentId, { parentId: root.parentId, x: root.x, y: root.y, index }, makeId);
   const namePath = (node: DesignNode, inPage: Page, top: string): string => { const names: string[] = []; for (let p: DesignNode | undefined = node; p && p.id !== top; p = p.parentId ? inPage.objects[p.parentId] : undefined) names.unshift(p.name); return names.join('/'); };
   const overrides = walkPage(page, [rootId]).filter((node) => node.id !== rootId && node.touched?.length).map((node) => ({ node, path: namePath(node, page, rootId) }));
-  const keep = Object.fromEntries((['item', 'constraints', 'hidden', 'locked'] as const).filter((key) => root[key] !== undefined).map((key) => [key, root[key]]));
+  const keep = Object.fromEntries((['item', 'constraints', 'hidden', 'locked', 'propRefs'] as const).filter((key) => root[key] !== undefined).map((key) => [key, root[key]]));
+  const nested = Boolean(root.parentId && page.objects[root.parentId]?.shapeRef && root.shapeRef);
+  const sourceProps = doc.components[root.componentId]?.props ?? [];
+  const targetProps = doc.components[targetComponentId]?.props ?? [];
+  const compatibleValues = Object.fromEntries(Object.entries(root.propValues ?? {}).filter(([id, value]) => {
+    const source = sourceProps.find((prop) => prop.id === id);
+    const target = targetProps.find((prop) => prop.id === id);
+    return source && target && source.type === target.type && typeof value === (target.type === 'boolean' ? 'boolean' : 'string');
+  }));
   const tx = composeTransactions(doc, [
     () => created.tx,
-    (current) => updateShape(current, pageId, created.rootId, keep as Partial<DesignNode>),
+    (current) => updateShape(current, pageId, created.rootId, { ...keep, ...(nested ? { shapeRef: root.shapeRef, instanceSwap: true } : {}), ...(Object.keys(compatibleValues).length ? { propValues: compatibleValues } : {}) } as Partial<DesignNode>),
     ...overrides.map(({ node, path }) => (current: DesignDocument) => {
       const nextPage = current.pages.find((item) => item.id === pageId)!;
       const target = walkPage(nextPage, [created.rootId]).find((candidate) => candidate.id !== created.rootId && namePath(candidate, nextPage, created.rootId) === path);
@@ -445,6 +489,7 @@ export function switchVariant(doc: DesignDocument, pageId: string, rootId: strin
       const patch = Object.fromEntries(groups.flatMap((group) => SYNC_GROUPS[group].map((attr) => [attr, (node as unknown as Record<string, unknown>)[attr]])));
       return updateShape(current, pageId, target.id, { ...patch, touched: groups.length ? groups : undefined } as Partial<DesignNode>);
     }),
+    (current) => applyAllInstanceProps(current, pageId, created.rootId),
     (current) => deleteShape(current, pageId, rootId)
   ]);
   return { tx, rootId: created.rootId };
@@ -474,6 +519,10 @@ export function tokenPatch(node: DesignNode, slot: TokenSlot, token: Token): Par
   }
 }
 
+export function tokenForMode(doc: DesignDocument, token: Token): Token {
+  return doc.tokenMode === 'dark' && token.darkValue !== undefined ? { ...token, value: token.darkValue } : token;
+}
+
 /** 속성 자리에 토큰을 연결하거나(tokenId) 끊는다(null). 연결하면 토큰 값을 바로 쓴다. */
 export function applyToken(doc: DesignDocument, pageId: string, nodeId: string, slot: TokenSlot, tokenId: string | null): Transaction {
   const node = doc.pages.find((page) => page.id === pageId)?.objects[nodeId];
@@ -483,7 +532,7 @@ export function applyToken(doc: DesignDocument, pageId: string, nodeId: string, 
   const { [slot]: _old, ...rest } = node.tokens ?? {};
   void _old;
   const tokens = token ? { ...rest, [slot]: token.id } : rest;
-  return updateShape(doc, pageId, nodeId, { tokens: Object.keys(tokens).length ? tokens : undefined, ...(token ? tokenPatch(node, slot, token) : {}) });
+  return updateShape(doc, pageId, nodeId, { tokens: Object.keys(tokens).length ? tokens : undefined, ...(token ? tokenPatch(node, slot, tokenForMode(doc, token)) : {}) });
 }
 
 /** 바뀐 토큰을 참조하는 모든 도형의 속성을 새 값으로 맞춘다. 지워진 토큰은 참조만 끊고 값은 둔다. */
@@ -496,7 +545,7 @@ export function syncTokens(doc: DesignDocument, tokenIds: ReadonlySet<string>): 
       const latest = current.pages.find((item) => item.id === page.id)?.objects[node.id];
       if (!latest) return EMPTY_TRANSACTION;
       if (!token) { const { [slot as TokenSlot]: _gone, ...rest } = latest.tokens ?? {}; void _gone; return updateShape(current, page.id, node.id, { tokens: Object.keys(rest).length ? rest : undefined }); }
-      return updateShape(current, page.id, node.id, tokenPatch(latest, slot as TokenSlot, token));
+      return updateShape(current, page.id, node.id, tokenPatch(latest, slot as TokenSlot, tokenForMode(current, token)));
     })));
   return composeTransactions(doc, steps);
 }

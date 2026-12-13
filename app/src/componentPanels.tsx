@@ -43,7 +43,7 @@ export function ComponentSection({ doc, page, node, onCreate, onSwitchVariant, o
       </section>
     );
   }
-  if (node.componentId && topInstanceRoot(page, node.id)?.id === node.id) return <InstanceSection doc={doc} node={node} onSwitchVariant={onSwitchVariant} onGoToMain={onGoToMain} onReset={onReset} onDetach={onDetach} props={props} />;
+  if (node.componentId && node.shapeRef) return <InstanceSection doc={doc} node={node} nested={topInstanceRoot(page, node.id)?.id !== node.id} onSwitchVariant={onSwitchVariant} onGoToMain={onGoToMain} onReset={onReset} onDetach={onDetach} props={props} />;
   const owner = propOwner(page, node);
   if (owner?.mainInstance && owner.componentId) return <PropLinks doc={doc} node={node} componentId={owner.componentId} actions={props} />;
   if (node.shapeRef) {
@@ -61,7 +61,7 @@ export function ComponentSection({ doc, page, node, onCreate, onSwitchVariant, o
   return null;
 }
 
-function InstanceSection({ doc, node, onSwitchVariant, onGoToMain, onReset, onDetach, props }: Omit<ComponentSectionProps, 'page' | 'onCreate'>): JSX.Element {
+function InstanceSection({ doc, node, nested, onSwitchVariant, onGoToMain, onReset, onDetach, props }: Omit<ComponentSectionProps, 'page' | 'onCreate'> & { nested: boolean }): JSX.Element {
   const component = doc.components[node.componentId!];
   const siblings = component ? variantSiblings(doc, component.id) : [];
   const keys = [...new Set(siblings.flatMap((item) => Object.keys(item.variant ?? {})))];
@@ -75,6 +75,7 @@ function InstanceSection({ doc, node, onSwitchVariant, onGoToMain, onReset, onDe
   return (
     <section className="style-section component-box">
       <div className="style-heading"><span>◇ 인스턴스 · {component?.name ?? '알 수 없음'}</span></div>
+      <label className="field full"><span>인스턴스 교체</span><select aria-label="인스턴스 교체" value={node.componentId} onChange={(event) => onSwitchVariant(event.target.value)}>{Object.values(doc.components).sort((a, b) => a.name.localeCompare(b.name)).map((item) => <option key={item.id} value={item.id}>{item.name}{item.variant ? ` · ${Object.entries(item.variant).map(([key, value]) => `${key}=${value}`).join(', ')}` : ''}</option>)}</select></label>
       {keys.map((key) => (
         <label className="field full" key={key}><span>{key}</span>
           <select value={component?.variant?.[key] ?? ''} onChange={(event) => pick(key, event.target.value)}>
@@ -86,7 +87,7 @@ function InstanceSection({ doc, node, onSwitchVariant, onGoToMain, onReset, onDe
       <div className="style-line wrap">
         <button className="small-action" onClick={onGoToMain}>메인으로 이동</button>
         <button className="small-action" onClick={onReset}>override 초기화</button>
-        <button className="small-action" onClick={onDetach}>인스턴스 분리</button>
+        {!nested ? <button className="small-action" onClick={onDetach}>인스턴스 분리</button> : null}
       </div>
     </section>
   );

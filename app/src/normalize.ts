@@ -1,5 +1,5 @@
 import type { DesignDocument } from './model.ts';
-import { applyChanges, composeTransactions, normalizeGroups, type Transaction } from './changes.ts';
+import { applyChanges, composeTransactions, EMPTY_TRANSACTION, normalizeGroups, type Transaction } from './changes.ts';
 import { relayoutTouched, touchedIds } from './layoutEdits.ts';
 import { idsOf, markTouched, syncComponents, syncTokens } from './components.ts';
 
@@ -11,12 +11,21 @@ import { idsOf, markTouched, syncComponents, syncTokens } from './components.ts'
  */
 export function normalizeAfterEdit(before: DesignDocument, tx: Transaction): Transaction {
   if (tx.redo.length === 0 || tx.redo.some((change) => change.type === 'setDocument')) return tx;
-  const tokenIds = new Set(tx.redo.flatMap((change) => (change.type === 'setToken' ? [change.token.id] : change.type === 'delToken' ? [change.id] : [])));
+  const tokenIds = new Set(tx.redo.flatMap((change) => (change.type === 'setToken' ? [change.token.id] : change.type === 'delToken' ? [change.id] : change.type === 'setTokenMode' ? Object.keys(before.tokens) : [])));
+  let tokenChanges = EMPTY_TRANSACTION;
   const full = composeTransactions(before, [
     () => tx,
     (current) => markTouched(before, current, tx),
-    (current) => syncTokens(current, tokenIds),
-    (current) => relayoutTouched(current, touchedIds(before, tx)),
+    (current) => { tokenChanges = syncTokens(current, tokenIds); return tokenChanges; },
+    (current) => {
+      const touched = touchedIds(before, tx);
+      for (const [pageId, ids] of touchedIds(before, tokenChanges)) {
+        const combined = touched.get(pageId) ?? new Set<string>();
+        ids.forEach((id) => combined.add(id));
+        touched.set(pageId, combined);
+      }
+      return relayoutTouched(current, touched);
+    },
     (current) => syncAfter(before, current)
   ]);
   return normalizeGroups(before, full);

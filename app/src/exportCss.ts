@@ -31,7 +31,7 @@ export function uniqueIn(taken: Set<string>, base: string): string {
  * 토큰을 CSS 변수로 쓰기 위한 표. byId는 토큰 id → var(), byColor는 색 값(소문자) → var().
  * fonts는 렌더하면서 모으는 글자 스타일 변수(font 줄임 값 → 변수 이름), families는 쓰인 글꼴 → 굵기 목록이다.
  */
-export interface TokenVars { byId: Map<string, string>; byColor: Map<string, string>; declarations: string[]; fonts: Map<string, string>; families: Map<string, Set<number>>; taken: Set<string> }
+export interface TokenVars { byId: Map<string, string>; byColor: Map<string, string>; themedColors: Map<string, string>; declarations: string[]; lightDeclarations: string[]; darkDeclarations: string[]; fonts: Map<string, string>; families: Map<string, Set<number>>; taken: Set<string> }
 
 /**
  * 문서의 모든 토큰을 :root CSS 변수로 만든다. 숫자 토큰은 길이(반경·글자 크기·간격)에만 연결되므로 px를 붙인다.
@@ -39,14 +39,22 @@ export interface TokenVars { byId: Map<string, string>; byColor: Map<string, str
  */
 export function tokenVars(doc: DesignDocument): TokenVars {
   const taken = new Set<string>();
-  const vars: TokenVars = { byId: new Map(), byColor: new Map(), declarations: [], fonts: new Map(), families: new Map(), taken };
+  const vars: TokenVars = { byId: new Map(), byColor: new Map(), themedColors: new Map(), declarations: [], lightDeclarations: [], darkDeclarations: [], fonts: new Map(), families: new Map(), taken };
   for (const token of Object.values(doc.tokens)) {
     const name = uniqueIn(taken, kebab(token.name, 'token'));
-    const value = token.type === 'color' ? String(token.value) : `${token.value}px`;
-    vars.declarations.push(`  --${name}: ${value};`);
+    const format = (value: string | number): string => token.type === 'color' ? String(value) : `${value}px`;
+    const effective = doc.tokenMode === 'dark' ? token.darkValue ?? token.value : token.value;
+    vars.declarations.push(`  --${name}: ${format(effective)};`);
+    if (token.darkValue !== undefined) {
+      vars.lightDeclarations.push(`  --${name}: ${format(token.value)};`);
+      vars.darkDeclarations.push(`  --${name}: ${format(token.darkValue)};`);
+    }
     vars.byId.set(token.id, `var(--${name})`);
-    const color = String(token.value).toLowerCase();
-    if (token.type === 'color' && !vars.byColor.has(color)) vars.byColor.set(color, `var(--${name})`);
+    const color = String(effective).toLowerCase();
+    if (token.type === 'color' && !vars.byColor.has(color)) {
+      vars.byColor.set(color, `var(--${name})`);
+      if (token.darkValue !== undefined) vars.themedColors.set(color, token.id);
+    }
   }
   return vars;
 }
@@ -73,7 +81,12 @@ export function withTokens(style: Style, node: DesignNode, vars: TokenVars): Sty
   const gapValues = layout?.type === 'grid' ? [layout.columnGap, layout.rowGap] : layout ? [layout.gap] : [];
   for (const key of ['columnGap', 'rowGap']) if (gap && gapValues.includes(next[key] as number)) next[key] = gap;
   for (const [key, value] of Object.entries(next)) {
-    if (typeof value === 'string') next[key] = value.replace(HEX, (hex) => vars.byColor.get(hex.toLowerCase()) ?? hex);
+    if (typeof value === 'string') next[key] = value.replace(HEX, (hex) => {
+      const color = hex.toLowerCase();
+      const themed = vars.themedColors.get(color);
+      if (themed && node.tokens?.fill !== themed && node.tokens?.stroke !== themed) return hex;
+      return vars.byColor.get(color) ?? hex;
+    });
   }
   return next;
 }
@@ -139,7 +152,11 @@ export function cssText(rules: readonly CssRule[], vars: TokenVars, options: { t
 
 /** 토큰 변수(:root) 블록. 파일을 나눠 낼 때는 tokens.css 하나에만 들어간다. 글꼴 불러오기는 fonts.css(fontsCss)에 있다. */
 export function tokenCss(vars: TokenVars): string[] {
-  return vars.declarations.length ? [`:root {\n${vars.declarations.join('\n')}\n}`] : [];
+  return [
+    ...(vars.declarations.length ? [`:root {\n${vars.declarations.join('\n')}\n}`] : []),
+    ...(vars.lightDeclarations.length ? [`[data-theme="light"] {\n${vars.lightDeclarations.join('\n')}\n}`] : []),
+    ...(vars.darkDeclarations.length ? [`[data-theme="dark"] {\n${vars.darkDeclarations.join('\n')}\n}`] : [])
+  ];
 }
 
 /** px 값을 rem(16px 기준)으로 바꾼 CSS. 검사 창의 단위 전환에 쓴다. */

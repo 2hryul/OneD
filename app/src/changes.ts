@@ -22,6 +22,7 @@ export type Change =
   | { type: 'delComponent'; id: string }
   | { type: 'setToken'; token: Token }
   | { type: 'delToken'; id: string }
+  | { type: 'setTokenMode'; mode?: 'dark' }
   // 파일 열기·가져오기는 도형 단위 편집이 아니라 문서 교체다. 되돌릴 수 있도록 문서 전체를 담는다.
   | { type: 'setDocument'; document: DesignDocument };
 
@@ -62,6 +63,7 @@ export function applyChanges(doc: DesignDocument, changes: readonly Change[]): D
     if (change.type === 'delComponent') { const { [change.id]: _removed, ...rest } = base.components; void _removed; base = { ...base, components: rest }; continue; }
     if (change.type === 'setToken') { base = { ...base, tokens: { ...base.tokens, [change.token.id]: change.token } }; continue; }
     if (change.type === 'delToken') { const { [change.id]: _removed, ...rest } = base.tokens; void _removed; base = { ...base, tokens: rest }; continue; }
+    if (change.type === 'setTokenMode') { const { tokenMode: _previous, ...rest } = base; void _previous; base = change.mode === 'dark' ? { ...rest, tokenMode: 'dark' } : rest; continue; }
     if (change.type === 'modPage') { base = withPageRenamed(base, drafts.get(change.pageId), change.pageId, change.name); continue; }
     if (change.type === 'delPage') { base = { ...base, pages: base.pages.filter((page) => page.id !== change.pageId) }; drafts.delete(change.pageId); continue; }
     applyToPage(draftPage(change.pageId), change);
@@ -240,6 +242,7 @@ export function deleteShape(doc: DesignDocument, pageId: string, id: string): Tr
 export function reparentShape(doc: DesignDocument, pageId: string, id: string, parentId: string | null, index: number): Transaction {
   const page = findPage(doc, pageId);
   const node = findNode(page, id);
+  if (node.instanceSwap && node.parentId !== parentId) throw new Error('교체된 중첩 인스턴스는 부모를 바꿀 수 없습니다. 먼저 바깥 인스턴스를 분리하거나 교체를 초기화하세요.');
   return {
     redo: [{ type: 'movObjects', pageId, ids: [id], parentId, index }],
     undo: [{ type: 'movObjects', pageId, ids: [id], parentId: node.parentId, index: childrenOf(page, node.parentId).indexOf(id) }]
@@ -648,6 +651,12 @@ export function setToken(doc: DesignDocument, token: Token): Transaction {
   const previous = doc.tokens[token.id];
   if (previous && JSON.stringify(previous) === JSON.stringify(token)) return EMPTY_TRANSACTION;
   return { redo: [{ type: 'setToken', token }], undo: [previous ? { type: 'setToken', token: previous } : { type: 'delToken', id: token.id }] };
+}
+
+export function setTokenMode(doc: DesignDocument, mode: 'light' | 'dark'): Transaction {
+  const next = mode === 'dark' ? 'dark' : undefined;
+  if (doc.tokenMode === next) return EMPTY_TRANSACTION;
+  return { redo: [{ type: 'setTokenMode', mode: next }], undo: [{ type: 'setTokenMode', mode: doc.tokenMode }] };
 }
 
 export function removeToken(doc: DesignDocument, id: string): Transaction {

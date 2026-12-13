@@ -70,12 +70,18 @@ export function figGlyphPath(fig: FigDocument, node: FigNode): string | null {
 }
 
 const availability = new Map<string, boolean>();
+let watchingFonts = false;
 
 /**
  * 글꼴이 이 브라우저에서 쓸 수 있는지. 기본 글꼴 두 가지(monospace, serif)를 대체로 둔 글자 폭이 둘 다 대체 글꼴과 같으면 없는 글꼴이다.
  * document.fonts.check()는 등록되지 않은 시스템 글꼴을 구분하지 못해 폭 비교를 쓴다. 브라우저 밖(테스트)에서는 있다고 본다.
  */
 export function fontAvailable(family: string): boolean {
+  if (!watchingFonts && typeof document !== 'undefined' && document.fonts) {
+    watchingFonts = true;
+    document.fonts.addEventListener('loadingdone', () => availability.clear());
+    document.fonts.addEventListener('loadingerror', () => availability.clear());
+  }
   const cached = availability.get(family);
   if (cached !== undefined) return cached;
   if (typeof document === 'undefined') return true;

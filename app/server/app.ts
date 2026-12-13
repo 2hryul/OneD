@@ -7,6 +7,7 @@ import { AuthError, AuthStore, type SessionUser } from './auth.ts';
 import { FileStore, type Room } from './room.ts';
 import { maskName, type Logger } from './log.ts';
 import type { ServerConfig } from './config.ts';
+import { SharedAssets } from './assets.ts';
 
 const MAX_BODY = 25 * 1024 * 1024;
 const HELLO_TIMEOUT_MS = 10_000;
@@ -15,14 +16,14 @@ const COLORS = ['#e8590c', '#2f9e44', '#1971c2', '#9c36b5', '#c2255c', '#0c8599'
 
 interface Client { ws: WebSocket; peer: Peer; user: SessionUser; room: Room; window: { start: number; count: number } }
 
-interface Context { config: ServerConfig; auth: AuthStore; files: FileStore; log: Logger; clients: Map<string, Set<Client>> }
+interface Context { config: ServerConfig; auth: AuthStore; files: FileStore; assets: SharedAssets; log: Logger; clients: Map<string, Set<Client>> }
 
 /** 협업 서버를 시작한다. 테스트에서는 port 0(빈 포트)으로 띄우고 close로 끈다. */
 export async function startServer(config: ServerConfig, log: Logger): Promise<{ port: number; close: () => Promise<void> }> {
   const context: Context = {
     config, log, clients: new Map(),
     auth: new AuthStore(join(config.dataDir, 'users.json'), config.sessionHours * 3_600_000),
-    files: new FileStore(config.dataDir)
+    files: new FileStore(config.dataDir), assets: new SharedAssets(config.dataDir)
   };
   const server = createServer((request, response) => { void handleHttp(context, request, response); });
   const sockets = new WebSocketServer({ noServer: true, maxPayload: MAX_BODY });
@@ -118,6 +119,18 @@ async function route(context: Context, request: IncomingMessage): Promise<unknow
     const body = await readBody(request) as { name?: unknown; doc?: unknown };
     try { return { file: context.files.create(user, body.name, body.doc) }; }
     catch (error) { throw new RequestError(400, error instanceof Error && error.message.length < 120 ? error.message : '문서 형식이 올바르지 않습니다.'); }
+  }
+  if (request.method === 'POST' && (path === '/api/assets/get' || path === '/api/assets/put')) {
+    const input = await readBody(request);
+    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new RequestError(400, '요청 형식이 올바르지 않습니다.');
+    const body = input as { fileId?: unknown; ids?: unknown; asset?: unknown };
+    if (typeof body.fileId !== 'string' || !context.files.list().some((file) => file.id === body.fileId)) throw new RequestError(404, '파일을 찾을 수 없습니다.');
+    if (path === '/api/assets/get') {
+      if (!Array.isArray(body.ids) || body.ids.length > 100 || !body.ids.every((id) => typeof id === 'string' && id.length > 0 && id.length <= 256)) throw new RequestError(400, '이미지 목록이 올바르지 않습니다.');
+      return { assets: context.assets.get(body.fileId, body.ids as string[]) };
+    }
+    try { context.assets.put(body.fileId, body.asset); return { ok: true }; }
+    catch (error) { throw new RequestError(400, error instanceof Error && error.message.length < 120 ? error.message : '이미지를 저장하지 못했습니다.'); }
   }
   throw new RequestError(404, '없는 경로입니다.');
 }

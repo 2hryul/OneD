@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 /** tools\figma-rule-checker\figma-rule-checker.html 안의 측정 엔진(<script id="engine">)을 꺼내 쓴다. */
-interface Entry { count: number; second: number; total: number; note: string; items: Array<{ id: string; name: string; detail: string }> }
+interface Entry { count: number; second: number; total: number; note: string; items: Array<{ id: string; name: string; detail: string; code: string }> }
 interface Check { id: string; label: string; how: string; total?: boolean; pair?: boolean }
 interface Screen { id: string; name: string; file: string; nodes: number; checks: Record<string, Entry> }
 interface Result { checks: Check[]; screens: Screen[]; defaults: string[]; files: Array<{ name: string; status: string }> }

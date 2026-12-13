@@ -932,7 +932,10 @@ function renderNode(node: DesignNode, parent: DesignNode | null, depth: number, 
     context.toggled.delete(node.id);
     return [`${indent}{(${toggle.prop} ?? ${toggle.defaultValue}) && (`, ...inner, `${indent})}`];
   }
-  if (node.componentId && !node.mainInstance && !root) return [`${indent}${usage(context, node, parent, listItem)}`];
+  // 교체된 중첩 인스턴스가 있는 바깥 인스턴스는 메인 컴포넌트 한 줄로 내면 교체가 사라진다.
+  // 해당 인스턴스만 펼쳐 실제 자식 트리를 내보내고, 교체된 자식은 자신의 컴포넌트로 출력한다.
+  const hasNestedSwap = node.componentId && !node.mainInstance && !root && walkPage(context.page, [node.id]).some((child) => child.id !== node.id && child.instanceSwap);
+  if (node.componentId && !node.mainInstance && !root && !hasNestedSwap) return [`${indent}${usage(context, node, parent, listItem)}`];
   const element = elementOf(node, phrasing, context);
   if (root) context.rootTag = element.tag;
   const className = root ? context.block : elementClass(context, node, element);

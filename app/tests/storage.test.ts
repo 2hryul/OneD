@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { parseNumberInput } from '../src/numberInput';
 import { RECOVERY_KEY, STORAGE_KEY, autosaver, keyValueDocStore, loadStoredDocument, openStartup, readRecovery, type DocStore } from '../src/storage';
 import { sampleDocument } from '../src/model';
@@ -23,7 +23,8 @@ function memoryDb(initial: Record<string, string> = {}, options: { broken?: bool
     data,
     get: async (key) => { await guard(); options.onGet?.(); await Promise.resolve(); return data.get(key) ?? null; },
     set: async (key, value) => { await guard(); if (options.failSetOver !== undefined && value.length > options.failSetOver) throw new Error('QuotaExceededError'); options.writes?.push(value); data.set(key, value); },
-    remove: async (key) => { await guard(); data.delete(key); }
+    remove: async (key) => { await guard(); data.delete(key); },
+    compareAndSet: async (key, expected, value) => { await guard(); const current = data.get(key) ?? null; if (current !== expected && current !== value) return false; if (options.failSetOver !== undefined && value.length > options.failSetOver) throw new Error('QuotaExceededError'); options.writes?.push(value); data.set(key, value); return true; }
   };
 }
 
@@ -59,19 +60,95 @@ describe('auto-save recovery', () => {
     expect(await readRecovery(store)).toEqual(['older work', '{not json']);
   });
 
+  it('retries if another tab adds a recovery copy at the same time', async () => {
+    const db = memoryDb({ [STORAGE_KEY]: '{broken' });
+    const compare = db.compareAndSet!;
+    let raced = false;
+    const racing: DocStore = { ...db, compareAndSet: async (key, expected, value) => {
+      if (key === RECOVERY_KEY && !raced) { raced = true; db.data.set(RECOVERY_KEY, JSON.stringify(['other tab'])); }
+      return compare(key, expected, value);
+    } };
+    const result = await loadStoredDocument(racing);
+    expect(result.recovery).toEqual(['other tab', '{broken']);
+    expect(result.saveBlocked).toBe(false);
+  });
+
   it('says so when the broken document could not be kept', async () => {
     const store = memoryDb({ [STORAGE_KEY]: '{not json' });
-    const failing: DocStore = { ...store, set: async () => { throw new Error('QuotaExceededError'); } };
+    const failing: DocStore = { ...store, set: async () => { throw new Error('QuotaExceededError'); }, compareAndSet: async () => { throw new Error('QuotaExceededError'); } };
     expect((await loadStoredDocument(failing)).notice).toContain('복구본도 저장하지 못했습니다');
+  });
+
+  it('blocks autosave and offers the original when a recovery copy cannot be written', async () => {
+    const db = memoryDb({ [STORAGE_KEY]: '{broken' });
+    const failing: DocStore = { ...db, set: async () => { throw new Error('quota'); }, compareAndSet: async () => { throw new Error('quota'); } };
+    const startup = await openStartup(failing, null);
+    expect(startup.saveBlocked).toBe(true);
+    expect(startup.recovery).toContain('{broken');
+    expect(await autosaver(startup.store)(startup.document)).toBe(false);
+    expect(db.data.get(STORAGE_KEY)).toBe('{broken');
+  });
+
+  it('blocks autosave when the initial document read fails after the store opens', async () => {
+    const db = memoryDb({ [STORAGE_KEY]: named('original') });
+    let reads = 0;
+    const intermittent: DocStore = { ...db, get: async (key) => {
+      if (key === STORAGE_KEY && ++reads === 2) throw new Error('read failed');
+      return db.get(key);
+    } };
+    const startup = await openStartup(intermittent, null);
+    expect(startup.saveBlocked).toBe(true);
+    expect(await autosaver(startup.store)(startup.document)).toBe(false);
+    expect(db.data.get(STORAGE_KEY)).toBe(named('original'));
   });
 
   it('reports a failed save instead of throwing', async () => {
     expect(await autosaver(keyValueDocStore(memoryStore({}, true)))(sampleDocument())).toBe(false);
     expect(await autosaver(keyValueDocStore(memoryStore()))(sampleDocument())).toBe(true);
   });
+
+  it('uses a cross-tab lock for fallback compare-and-save', async () => {
+    const request = vi.fn(async (_name: string, callback: () => boolean) => callback());
+    vi.stubGlobal('navigator', { locks: { request } });
+    try {
+      const raw = memoryStore({ [STORAGE_KEY]: named('first') });
+      const store = keyValueDocStore(raw);
+      expect(await store.compareAndSet!(STORAGE_KEY, named('first'), named('second'))).toBe(true);
+      expect(await store.compareAndSet!(STORAGE_KEY, named('first'), named('third'))).toBe(false);
+      expect(raw.data.get(STORAGE_KEY)).toBe(named('second'));
+      expect(request).toHaveBeenCalledTimes(2);
+    } finally { vi.unstubAllGlobals(); }
+  });
 });
 
 describe('IndexedDB auto-save', () => {
+  it('does not overwrite a newer document saved by another tab', async () => {
+    const db = memoryDb({ [STORAGE_KEY]: named('Original') });
+    const first = await openStartup(db, null);
+    const second = await openStartup(db, null);
+    const saveFirst = autosaver(first.store, first.baseRaw);
+    const saveSecond = autosaver(second.store, second.baseRaw);
+    expect(await saveFirst({ ...first.document, name: 'First tab' })).toBe(true);
+    expect(await saveSecond({ ...second.document, name: 'Second tab' })).toBe('conflict');
+    expect(JSON.parse(db.data.get(STORAGE_KEY)!).name).toBe('First tab');
+    expect(await saveSecond({ ...second.document, name: 'More edits' })).toBe('conflict');
+    expect(await saveFirst({ ...first.document, name: 'First tab again' })).toBe(true);
+  });
+
+  it('preserves the legacy document if another tab writes during migration', async () => {
+    const legacy = memoryStore({ [STORAGE_KEY]: named('Legacy') });
+    const db = memoryDb();
+    const compare = db.compareAndSet!;
+    let raced = false;
+    const racing: DocStore = { ...db, compareAndSet: async (key, expected, value) => {
+      if (key === STORAGE_KEY && !raced) { raced = true; db.data.set(STORAGE_KEY, named('Other tab')); }
+      return compare(key, expected, value);
+    } };
+    const startup = await openStartup(racing, legacy);
+    expect(startup.document.name).toBe('Other tab');
+    expect(startup.recovery).toContain(named('Legacy'));
+    expect(legacy.data.has(STORAGE_KEY)).toBe(false);
+  });
   it('moves a saved document out of localStorage on first start', async () => {
     const legacy = memoryStore({ [STORAGE_KEY]: named('My work') });
     const db = memoryDb();
